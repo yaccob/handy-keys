@@ -257,7 +257,7 @@ pub(crate) fn spawn(
     // Tap-through needs the grab: an event of a device read without one has
     // already reached the desktop.
     let tap = tap.filter(|_| grab.is_some()).map(|config| {
-        let shared = Arc::new(TapShared::default());
+        let shared = Arc::new(TapShared::with_pause(Arc::clone(&config.paused)));
         tap_through::spawn_deadline_watcher(
             Arc::clone(&shared),
             Arc::clone(&running),

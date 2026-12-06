@@ -550,7 +550,7 @@ pub(crate) fn spawn(
     let thread_running = Arc::clone(&running);
     let thread_blocking = blocking_hotkeys.clone();
     let tap_through = tap.map(|config| {
-        let shared = Arc::new(TapShared::default());
+        let shared = Arc::new(TapShared::with_pause(Arc::clone(&config.paused)));
         tap_through::spawn_deadline_watcher(
             Arc::clone(&shared),
             Arc::clone(&running),

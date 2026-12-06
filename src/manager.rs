@@ -140,6 +140,8 @@ pub struct HotkeyManager {
     /// Linux: the desktop's key repeat delay and interval, shared with the
     /// listener (see [`HotkeyManager::set_key_repeat`]).
     key_repeat: Option<KeyRepeat>,
+    /// Shared with the listener: tap-through paused.
+    tap_paused: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl HotkeyManager {
@@ -168,6 +170,7 @@ impl HotkeyManager {
             blocking_hotkeys: None,
             tap_hotkeys: None,
             key_repeat: None,
+            tap_paused: None,
         })
     }
 
@@ -182,6 +185,7 @@ impl HotkeyManager {
         let blocking_hotkeys: BlockingHotkeys = Arc::new(Mutex::new(HashSet::new()));
         let tap_hotkeys: TapThroughHotkeys = Arc::new(Mutex::new(HashMap::new()));
         let key_repeat = Arc::new(Mutex::new(None));
+        let tap_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let (tx, rx) = mpsc::channel();
         let state = Arc::new(Mutex::new(ManagerState::new()));
@@ -206,6 +210,7 @@ impl HotkeyManager {
                 hotkeys: tap_hotkeys.clone(),
                 report,
                 repeat: Arc::clone(&key_repeat),
+                paused: Arc::clone(&tap_paused),
             },
         )?;
 
@@ -224,6 +229,7 @@ impl HotkeyManager {
             blocking_hotkeys: Some(blocking_hotkeys),
             tap_hotkeys: Some(tap_hotkeys),
             key_repeat: Some(key_repeat),
+            tap_paused: Some(tap_paused),
         })
     }
 
@@ -357,6 +363,18 @@ impl HotkeyManager {
             if let Ok(mut repeat) = repeat.lock() {
                 *repeat = Some((delay, interval));
             }
+        }
+    }
+
+    /// Pause tap-through: while paused, a tap-through hotkey's press is the
+    /// hotkey's at once (`Pressed` and `Held` together), and nothing reaches
+    /// the application, as with a hotkey from [`HotkeyManager::register`].
+    /// For when its press means something else to the caller for a while,
+    /// such as ending what an earlier press started. A press already held
+    /// back keeps its course.
+    pub fn set_tap_through_paused(&self, paused: bool) {
+        if let Some(flag) = &self.tap_paused {
+            flag.store(paused, std::sync::atomic::Ordering::SeqCst);
         }
     }
 

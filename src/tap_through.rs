@@ -58,6 +58,9 @@ pub(crate) struct TapConfig {
     /// computed; `None` counts the kernel's repeats instead.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub repeat: KeyRepeat,
+    /// While set, a tap-through hotkey's press is the hotkey's at once
+    /// ([`crate::HotkeyManager::set_tap_through_paused`]).
+    pub paused: Arc<AtomicBool>,
 }
 
 /// Spawn the deadline watcher of a listener's tap-through state.
@@ -179,6 +182,9 @@ struct Pending<E> {
 /// The tap-through state of one listener.
 #[derive(Debug)]
 pub(crate) struct TapThrough<E> {
+    /// Set by the caller while a press of a tap-through hotkey means
+    /// something else to it: a press is then the hotkey's at once.
+    paused: Arc<AtomicBool>,
     pending: Option<Pending<E>>,
     /// Presses decided as holds: their repeats and key-up are blocked.
     held: HashMap<u32, Hotkey>,
@@ -188,7 +194,15 @@ pub(crate) struct TapThrough<E> {
 
 impl<E> Default for TapThrough<E> {
     fn default() -> Self {
+        Self::with_pause(Arc::new(AtomicBool::new(false)))
+    }
+}
+
+impl<E> TapThrough<E> {
+    /// A state whose holding back `paused` switches off.
+    pub(crate) fn with_pause(paused: Arc<AtomicBool>) -> Self {
         Self {
+            paused,
             pending: None,
             held: HashMap::new(),
             passed: HashSet::new(),
@@ -307,6 +321,21 @@ impl<E> TapThrough<E> {
 
         if part == PressPart::Down {
             if let Some((hotkey, hold_time)) = matched {
+                if self.paused.load(Ordering::SeqCst) {
+                    // Paused: the press is the hotkey's at once, as a
+                    // blocking hotkey's would be.
+                    self.held.insert(key_id, hotkey);
+                    out.events.push(TapEvent {
+                        hotkey,
+                        phase: TapPhase::Pressed,
+                    });
+                    out.events.push(TapEvent {
+                        hotkey,
+                        phase: TapPhase::Held,
+                    });
+                    out.current = Current::Block;
+                    return out;
+                }
                 self.pending = Some(Pending {
                     key_id,
                     hotkey,
@@ -427,6 +456,16 @@ impl<E> Default for TapShared<E> {
     fn default() -> Self {
         Self {
             state: Mutex::new(TapThrough::default()),
+            wake: Condvar::new(),
+        }
+    }
+}
+
+impl<E> TapShared<E> {
+    /// The shared state of a listener, paused by `paused`.
+    pub(crate) fn with_pause(paused: Arc<AtomicBool>) -> Self {
+        Self {
+            state: Mutex::new(TapThrough::with_pause(paused)),
             wake: Condvar::new(),
         }
     }
@@ -767,6 +806,28 @@ mod tests {
         let outcome = up(&mut tt, &clock, 10);
         assert_eq!(outcome.current, Current::Undecided);
         assert!(outcome.events.is_empty());
+    }
+
+    #[test]
+    fn while_paused_a_press_is_the_hotkeys_at_once() {
+        // The caller pauses tap-through while the hotkey's press means
+        // something else (a recording runs): nothing is held back.
+        let clock = Clock::new();
+        let paused = Arc::new(AtomicBool::new(true));
+        let mut tt = TapThrough::with_pause(Arc::clone(&paused));
+        let outcome = down(&mut tt, &clock, 0);
+        assert_eq!(outcome.current, Current::Block);
+        assert_eq!(phases(&outcome), vec![TapPhase::Pressed, TapPhase::Held]);
+        assert_eq!(tt.next_deadline(), None);
+        assert_eq!(repeat(&mut tt, &clock, 225).current, Current::Block);
+        let outcome = up(&mut tt, &clock, 100);
+        assert_eq!(outcome.current, Current::Block);
+        assert!(outcome.flush.is_none());
+        assert_eq!(phases(&outcome), vec![TapPhase::Released]);
+        // Resumed, the next press is held back again.
+        paused.store(false, Ordering::SeqCst);
+        let outcome = down(&mut tt, &clock, 1000);
+        assert_eq!(phases(&outcome), vec![TapPhase::Pressed]);
     }
 
     #[test]

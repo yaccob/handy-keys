@@ -96,7 +96,7 @@ pub(crate) fn spawn(
     // Tap-through hotkeys: the state the tap callback and the deadline
     // watcher share.
     let tap_through = tap.map(|config| {
-        let shared = Arc::new(TapShared::default());
+        let shared = Arc::new(TapShared::with_pause(Arc::clone(&config.paused)));
         tap_through::spawn_deadline_watcher(
             Arc::clone(&shared),
             Arc::clone(&running),
