@@ -425,10 +425,28 @@ impl CallbackCtx {
         }
     }
 
-    /// Send held-back events on, marked as ours.
+    /// Send held-back events on, marked as ours, one press per event: each
+    /// key-down without its autorepeat mark, followed by a key-up made from
+    /// it, except the last, whose key-up comes next (the original one, sent
+    /// on behind these, or the real one later if the key is still held).
+    ///
+    /// Sent on as they came, the autorepeats arrive after the key went up,
+    /// and macOS drops them: the user's check of 2026-12-06 held Space about
+    /// a second and got 1 space instead of about 27, with every repeat
+    /// delivered to TextEdit. Separate presses each type their character.
     fn post_flushed(&self, proxy: CGEventTapProxy, flushed: Flushed<Option<HeldEvent>>) {
-        for held in flushed.events.into_iter().flatten() {
-            self.post_marked(proxy, &held.0);
+        let held: Vec<HeldEvent> = flushed.events.into_iter().flatten().collect();
+        let last = held.len().saturating_sub(1);
+        for (i, event) in held.iter().enumerate() {
+            let down = &event.0;
+            CGEvent::set_integer_value_field(Some(down), CGEventField::KeyboardEventAutorepeat, 0);
+            self.post_marked(proxy, down);
+            if i < last {
+                if let Some(up) = CGEvent::new_copy(Some(down)) {
+                    CGEvent::set_type(Some(&up), CGEventType::KeyUp);
+                    self.post_marked(proxy, &up);
+                }
+            }
         }
     }
 
@@ -1645,15 +1663,68 @@ mod tap_through_tests {
             rig.key(VK_SPACE, Up, 240),
             "the original key-up follows as a copy"
         );
+        // Each held-back event goes out as a press of its own: macOS drops
+        // autorepeats that arrive after the key went up (the user's check of
+        // 2026-12-06: Space held about 1 s typed 1 space instead of about 27,
+        // with every repeat delivered to TextEdit).
         assert_eq!(
             posted(),
             vec![
                 (VK_SPACE, true, false, true),
-                (VK_SPACE, true, true, true),
+                (VK_SPACE, false, false, true),
+                (VK_SPACE, true, false, true),
                 (VK_SPACE, false, false, true),
             ]
         );
         assert_eq!(rig.phases(), vec![TapPhase::Pressed, TapPhase::Tapped]);
+    }
+
+    #[test]
+    fn many_repeats_go_out_as_one_press_each() {
+        let rig = Rig::new("Space", &[]);
+        // Within the rig's hold time of 300 ms.
+        assert!(rig.key(VK_SPACE, Down, 0));
+        for i in 0..26 {
+            assert!(rig.key(VK_SPACE, Repeat, 100 + 7 * i));
+        }
+        assert!(rig.key(VK_SPACE, Up, 290));
+        let posted = posted();
+        let presses = posted.iter().filter(|p| p.1).count();
+        let releases = posted.iter().filter(|p| !p.1).count();
+        assert_eq!(
+            (presses, releases),
+            (27, 27),
+            "27 key-downs, each followed by its key-up: {posted:?}"
+        );
+        assert!(
+            posted.iter().all(|p| !p.2 && p.3),
+            "none marked as autorepeat, every one marked as ours: {posted:?}"
+        );
+        assert!(
+            posted.chunks(2).all(|pair| pair[0].1 && !pair[1].1),
+            "down and up alternate: {posted:?}"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_press_leaves_its_key_down_for_the_real_key_up() {
+        let rig = Rig::new("Space", &[]);
+        assert!(rig.key(VK_SPACE, Down, 0));
+        assert!(rig.key(VK_SPACE, Repeat, 225));
+        assert!(rig.key(VK_A, Down, 240), "A follows as a copy");
+        // Space is still held: its last press stays down, and the real
+        // key-up that comes later ends it.
+        assert_eq!(
+            posted(),
+            vec![
+                (VK_SPACE, true, false, true),
+                (VK_SPACE, false, false, true),
+                (VK_SPACE, true, false, true),
+                (VK_A, true, false, true),
+            ]
+        );
+        assert!(!rig.key(VK_SPACE, Up, 300), "the real key-up passes");
+        assert!(posted().is_empty());
     }
 
     #[test]
