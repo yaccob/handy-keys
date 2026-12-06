@@ -183,6 +183,333 @@ mod macos {
             "did not observe injected F20 key-up"
         );
     }
+
+    // ---- Tap-through, end to end ----
+    //
+    // A raw tap downstream of the tap-through listener records what reaches
+    // the rest of the system. It has to be a raw tap: a KeyboardListener
+    // passes the events a tap-through listener sent on without reporting
+    // them. F20 is the tap-through key, F19 the "other key"; neither types
+    // anything, so the session the tests run in stays undisturbed.
+
+    mod tap_through {
+        use super::*;
+        use std::ffi::c_void;
+        use std::ptr::NonNull;
+        use std::sync::mpsc;
+        use std::sync::Mutex;
+        use std::thread::{self, JoinHandle};
+
+        use handy_keys::{HotkeyManager, HotkeyState};
+        use objc2_core_foundation::{CFMachPort, CFRunLoop};
+        use objc2_core_graphics::{
+            CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
+            CGEventTapProxy, CGEventType,
+        };
+
+        const VK_F19: u16 = 0x50;
+        const HOLD: Duration = Duration::from_millis(300);
+
+        /// A key event as the downstream tap saw it.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Seen {
+            keycode: u16,
+            down: bool,
+        }
+
+        fn down(keycode: u16) -> Seen {
+            Seen {
+                keycode,
+                down: true,
+            }
+        }
+
+        fn up(keycode: u16) -> Seen {
+            Seen {
+                keycode,
+                down: false,
+            }
+        }
+
+        type SeenLog = Mutex<Vec<Seen>>;
+
+        unsafe extern "C-unwind" fn observe(
+            _proxy: CGEventTapProxy,
+            event_type: CGEventType,
+            event: NonNull<CGEvent>,
+            user_info: *mut c_void,
+        ) -> *mut CGEvent {
+            let log = &*(user_info as *const SeenLog);
+            if event_type == CGEventType::KeyDown || event_type == CGEventType::KeyUp {
+                let keycode = CGEvent::integer_value_field(
+                    Some(event.as_ref()),
+                    CGEventField::KeyboardEventKeycode,
+                ) as u16;
+                if keycode == VK_F19 || keycode == VK_F20 {
+                    if let Ok(mut log) = log.lock() {
+                        log.push(Seen {
+                            keycode,
+                            down: event_type == CGEventType::KeyDown,
+                        });
+                    }
+                }
+            }
+            event.as_ptr()
+        }
+
+        /// A raw tap at the head of the session taps, on a thread of its
+        /// own, for `window`. Returns once the tap is in place; every tap
+        /// created after it sees events before it. Join the handle for what
+        /// it saw.
+        fn observe_for(window: Duration) -> JoinHandle<Vec<Seen>> {
+            observe_at(
+                window,
+                CGEventTapLocation::SessionEventTap,
+                CGEventTapPlacement::HeadInsertEventTap,
+            )
+        }
+
+        /// [`observe_for`] at a given place: the tail of the session taps
+        /// sees what every other process's session tap let through, the
+        /// annotated session tap what goes on to the applications.
+        fn observe_at(
+            window: Duration,
+            location: CGEventTapLocation,
+            placement: CGEventTapPlacement,
+        ) -> JoinHandle<Vec<Seen>> {
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let handle = thread::spawn(move || {
+                let log: &'static SeenLog = Box::leak(Box::new(Mutex::new(Vec::new())));
+                let mask: CGEventMask = (1 << CGEventType::KeyDown.0) | (1 << CGEventType::KeyUp.0);
+                let tap = unsafe {
+                    CGEvent::tap_create(
+                        location,
+                        placement,
+                        CGEventTapOptions::ListenOnly,
+                        mask,
+                        Some(observe),
+                        log as *const SeenLog as *mut c_void,
+                    )
+                }
+                .expect(
+                    "observer tap failed — grant accessibility permission to the terminal \
+                     running this test",
+                );
+                let source = CFMachPort::new_run_loop_source(None, Some(&tap), 0)
+                    .expect("observer run loop source");
+                let run_loop = CFRunLoop::current().expect("thread has a run loop");
+                run_loop.add_source(Some(&source), unsafe {
+                    objc2_core_foundation::kCFRunLoopCommonModes
+                });
+                CGEvent::tap_enable(&tap, true);
+                ready_tx.send(()).unwrap();
+                let until = Instant::now() + window;
+                while let Some(left) = until.checked_duration_since(Instant::now()) {
+                    CFRunLoop::run_in_mode(
+                        unsafe { objc2_core_foundation::kCFRunLoopDefaultMode },
+                        left.as_secs_f64(),
+                        false,
+                    );
+                }
+                CGEvent::tap_enable(&tap, false);
+                CFMachPort::invalidate(&tap);
+                let seen = log.lock().unwrap().clone();
+                seen
+            });
+            ready_rx.recv().expect("observer tap thread");
+            handle
+        }
+
+        fn post_key(keycode: u16, key_down: bool) {
+            let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
+            let event = CGEvent::new_keyboard_event(source.as_deref(), keycode, key_down)
+                .expect("failed to create keyboard event");
+            // An event made from the HID state takes over its flags, and
+            // after a synthetic F-key those include Fn: F20 would then no
+            // longer match its hotkey, and the press would pass untouched.
+            CGEvent::set_flags(Some(&event), CGEventFlags::empty());
+            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+        }
+
+        fn pause(ms: u64) {
+            thread::sleep(Duration::from_millis(ms));
+        }
+
+        /// A blocking manager with F20 as a tap-through hotkey; created after
+        /// the observer, so its tap comes first.
+        fn f20_tap_through() -> HotkeyManager {
+            let manager = HotkeyManager::new_with_blocking().expect("blocking manager");
+            manager
+                .register_tap_through("F20".parse().unwrap(), HOLD)
+                .expect("register F20 as tap-through");
+            manager
+        }
+
+        fn states(manager: &HotkeyManager) -> Vec<HotkeyState> {
+            let mut out = Vec::new();
+            while let Some(e) = manager.try_recv() {
+                out.push(e.state);
+            }
+            out
+        }
+
+        /// What the user found typing in TextEdit (2026-12-06): a Space
+        /// tapped on its own never reached the app, although the manager
+        /// reported it tapped.
+        #[test]
+        #[ignore = "needs accessibility permission; run: cargo test --test synthetic_input -- --ignored"]
+        fn a_tapped_key_reaches_downstream() {
+            let _serial = serial();
+            let observer = observe_for(Duration::from_millis(1500));
+            let manager = f20_tap_through();
+            post_key(VK_F20, true);
+            pause(50);
+            post_key(VK_F20, false);
+            let seen = observer.join().unwrap();
+            let states = states(&manager);
+            assert_eq!(
+                seen,
+                vec![down(VK_F20), up(VK_F20)],
+                "downstream saw {seen:?}; the manager reported {states:?}"
+            );
+            assert_eq!(states, vec![HotkeyState::Pressed, HotkeyState::Tapped]);
+        }
+
+        /// The same tap, seen behind every other process's session tap and
+        /// where events go on to the applications. A plain F19 press first
+        /// shows that the observer sees what passes untouched.
+        fn tapped_key_reaches(location: CGEventTapLocation, placement: CGEventTapPlacement) {
+            let _serial = serial();
+            let observer = observe_at(Duration::from_millis(1800), location, placement);
+            let manager = f20_tap_through();
+            post_key(VK_F19, true);
+            pause(40);
+            post_key(VK_F19, false);
+            pause(200);
+            post_key(VK_F20, true);
+            pause(50);
+            post_key(VK_F20, false);
+            let seen = observer.join().unwrap();
+            let states = states(&manager);
+            assert_eq!(
+                seen,
+                vec![down(VK_F19), up(VK_F19), down(VK_F20), up(VK_F20)],
+                "observer at {location:?}/{placement:?} saw {seen:?}; the manager reported \
+                 {states:?}"
+            );
+            // Without these, F20 might simply have passed untouched.
+            assert_eq!(states, vec![HotkeyState::Pressed, HotkeyState::Tapped]);
+        }
+
+        #[test]
+        #[ignore = "needs accessibility permission; run: cargo test --test synthetic_input -- --ignored"]
+        fn a_tapped_key_reaches_the_last_session_tap() {
+            tapped_key_reaches(
+                CGEventTapLocation::SessionEventTap,
+                CGEventTapPlacement::TailAppendEventTap,
+            );
+        }
+
+        #[test]
+        #[ignore = "needs accessibility permission; run: cargo test --test synthetic_input -- --ignored"]
+        fn a_tapped_key_reaches_the_annotated_session() {
+            tapped_key_reaches(
+                CGEventTapLocation::AnnotatedSessionEventTap,
+                CGEventTapPlacement::HeadInsertEventTap,
+            );
+        }
+
+        /// Another key pressed while the tap-through key is held back: both
+        /// reach downstream, in the order they were pressed.
+        #[test]
+        #[ignore = "needs accessibility permission; run: cargo test --test synthetic_input -- --ignored"]
+        fn an_interrupted_key_reaches_downstream_in_order() {
+            let _serial = serial();
+            let observer = observe_for(Duration::from_millis(1500));
+            let manager = f20_tap_through();
+            post_key(VK_F20, true);
+            pause(30);
+            post_key(VK_F19, true);
+            pause(30);
+            post_key(VK_F20, false);
+            pause(30);
+            post_key(VK_F19, false);
+            let seen = observer.join().unwrap();
+            let states = states(&manager);
+            assert_eq!(
+                seen,
+                vec![down(VK_F20), down(VK_F19), up(VK_F20), up(VK_F19)],
+                "downstream saw {seen:?}; the manager reported {states:?}"
+            );
+        }
+
+        /// Typing on after a tap (the lost "c" of "a b c"): the next key
+        /// reaches downstream too, and so does a second tap.
+        #[test]
+        #[ignore = "needs accessibility permission; run: cargo test --test synthetic_input -- --ignored"]
+        fn keys_after_a_tap_reach_downstream() {
+            let _serial = serial();
+            let observer = observe_for(Duration::from_millis(2000));
+            let manager = f20_tap_through();
+            post_key(VK_F20, true);
+            pause(40);
+            post_key(VK_F20, false);
+            pause(40);
+            post_key(VK_F19, true);
+            pause(40);
+            post_key(VK_F19, false);
+            pause(40);
+            post_key(VK_F20, true);
+            pause(40);
+            post_key(VK_F20, false);
+            pause(40);
+            post_key(VK_F19, true);
+            pause(40);
+            post_key(VK_F19, false);
+            let seen = observer.join().unwrap();
+            let states = states(&manager);
+            assert_eq!(
+                seen,
+                vec![
+                    down(VK_F20),
+                    up(VK_F20),
+                    down(VK_F19),
+                    up(VK_F19),
+                    down(VK_F20),
+                    up(VK_F20),
+                    down(VK_F19),
+                    up(VK_F19),
+                ],
+                "downstream saw {seen:?}; the manager reported {states:?}"
+            );
+        }
+
+        /// Held past its hold time, the key never reaches downstream.
+        #[test]
+        #[ignore = "needs accessibility permission; run: cargo test --test synthetic_input -- --ignored"]
+        fn a_held_key_never_reaches_downstream() {
+            let _serial = serial();
+            let observer = observe_for(Duration::from_millis(1500));
+            let manager = f20_tap_through();
+            post_key(VK_F20, true);
+            pause(HOLD.as_millis() as u64 + 300);
+            post_key(VK_F20, false);
+            let seen = observer.join().unwrap();
+            let states = states(&manager);
+            assert!(
+                seen.is_empty(),
+                "downstream saw {seen:?}; the manager reported {states:?}"
+            );
+            assert_eq!(
+                states,
+                vec![
+                    HotkeyState::Pressed,
+                    HotkeyState::Held,
+                    HotkeyState::Released
+                ]
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
