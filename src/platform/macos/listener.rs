@@ -323,19 +323,32 @@ fn event_time(event: &CGEvent) -> Duration {
             clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
         )
     };
-    let off_ticks = now_ticks.abs_diff(ts);
-    let off_ns = now_ns.abs_diff(ts);
-    if off_ticks.min(off_ns) > PLAUSIBLE_EVENT_AGE {
+    let mut info = MachTimebaseInfo::default();
+    unsafe { mach_timebase_info(&mut info) };
+    read_event_time(ts, now_ticks, now_ns, &info)
+}
+
+/// [`event_time`] on given clock readings. Both readings of `ts` are
+/// compared with now in nanoseconds; an unstamped event (0) or one far from
+/// now by either reading counts as now.
+fn read_event_time(ts: u64, now_ticks: u64, now_ns: u64, timebase: &MachTimebaseInfo) -> Duration {
+    let ticks_to_ns = |ticks: u64| -> u64 {
+        if timebase.denom == 0 {
+            return ticks;
+        }
+        let ns = u128::from(ticks) * u128::from(timebase.numer) / u128::from(timebase.denom);
+        u64::try_from(ns).unwrap_or(u64::MAX)
+    };
+    if ts == 0 {
         return Duration::from_nanos(now_ns);
     }
-    if off_ticks < off_ns {
-        let mut info = MachTimebaseInfo::default();
-        unsafe { mach_timebase_info(&mut info) };
-        if info.denom == 0 {
-            return Duration::from_nanos(ts);
-        }
-        let ns = u128::from(ts) * u128::from(info.numer) / u128::from(info.denom);
-        Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
+    let off_as_ticks = ticks_to_ns(now_ticks.abs_diff(ts));
+    let off_as_ns = now_ns.abs_diff(ts);
+    if off_as_ticks.min(off_as_ns) > PLAUSIBLE_EVENT_AGE {
+        return Duration::from_nanos(now_ns);
+    }
+    if off_as_ticks < off_as_ns {
+        Duration::from_nanos(ticks_to_ns(ts))
     } else {
         Duration::from_nanos(ts)
     }
@@ -1744,5 +1757,34 @@ mod tap_through_tests {
             clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         });
         assert_near_uptime(&event, "nanoseconds");
+    }
+
+    #[test]
+    fn event_time_holds_on_a_mac_booted_a_minute_ago() {
+        // Apple silicon's timebase: 125/3 ns per tick. 82 s after boot an
+        // unstamped event (0) is closer to now in ticks than in nanoseconds;
+        // it must still count as now (found on a fresh CI runner).
+        let apple_silicon = MachTimebaseInfo {
+            numer: 125,
+            denom: 3,
+        };
+        let now_ns = 82_000_000_000;
+        let now_ticks = now_ns * 3 / 125;
+        let read = |ts| read_event_time(ts, now_ticks, now_ns, &apple_silicon);
+        assert_eq!(read(0), Duration::from_nanos(now_ns));
+        assert_eq!(
+            read(now_ticks - 24_000),
+            Duration::from_nanos(now_ns - 1_000_000)
+        );
+        assert_eq!(
+            read(now_ns - 1_000_000),
+            Duration::from_nanos(now_ns - 1_000_000)
+        );
+        // Intel: ticks are nanoseconds.
+        let intel = MachTimebaseInfo { numer: 1, denom: 1 };
+        assert_eq!(
+            read_event_time(now_ns - 5, now_ns, now_ns, &intel),
+            Duration::from_nanos(now_ns - 5)
+        );
     }
 }
