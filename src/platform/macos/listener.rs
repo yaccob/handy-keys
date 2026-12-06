@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource};
 use objc2_core_graphics::{
@@ -18,6 +19,10 @@ use objc2_core_graphics::{
 
 use crate::error::{Error, Result};
 use crate::platform::state::{BlockingHotkeys, ListenerState};
+use crate::tap_through::{
+    self, Current, Flushed, PressPart, TapConfig, TapPhase, TapReporter, TapShared,
+    TapThroughHotkeys,
+};
 use crate::types::{Key, KeyEvent, Modifiers};
 
 use super::keycode::{flags_have_alpha_shift, flags_have_fn, keycode_to_key, keycode_to_modifier};
@@ -69,7 +74,10 @@ pub(crate) struct MacOSListenerState {
 }
 
 /// Spawn a macOS keyboard listener using CGEventTap
-pub(crate) fn spawn(blocking_hotkeys: Option<BlockingHotkeys>) -> Result<MacOSListenerState> {
+pub(crate) fn spawn(
+    blocking_hotkeys: Option<BlockingHotkeys>,
+    tap: Option<TapConfig>,
+) -> Result<MacOSListenerState> {
     if !check_accessibility() {
         return Err(Error::AccessibilityNotGranted);
     }
@@ -85,8 +93,24 @@ pub(crate) fn spawn(blocking_hotkeys: Option<BlockingHotkeys>) -> Result<MacOSLi
     let thread_state = Arc::clone(&state);
     let thread_running = Arc::clone(&running);
 
+    // Tap-through hotkeys: the state the tap callback and the deadline
+    // watcher share.
+    let tap_through = tap.map(|config| {
+        let shared = Arc::new(TapShared::default());
+        tap_through::spawn_deadline_watcher(
+            Arc::clone(&shared),
+            Arc::clone(&running),
+            Arc::clone(&config.report),
+        );
+        MacTap {
+            hotkeys: config.hotkeys,
+            shared,
+            report: config.report,
+        }
+    });
+
     let handle = thread::spawn(move || {
-        run_event_tap(thread_state, thread_running, init_tx);
+        run_event_tap(thread_state, thread_running, init_tx, tap_through);
     });
 
     // Wait for the event tap to be created
@@ -226,13 +250,197 @@ struct CallbackCtx {
     state: Arc<Mutex<ListenerState>>,
     tap: Cell<Option<NonNull<CFMachPort>>>,
     presses: RefCell<PressBlocking>,
+    /// Tap-through hotkeys, when the listener applies them.
+    tap_through: Option<MacTap>,
+    /// Sends an event on to the applications; `CGEventTapPostEvent`, or a
+    /// recorder in tests.
+    post: fn(CGEventTapProxy, &CGEvent),
+    /// An event's time on a clock that counts up steadily; [`event_time`],
+    /// or the raw timestamp in tests.
+    clock: fn(&CGEvent) -> Duration,
+}
+
+/// Marker in `EventSourceUserData` of the events this listener sends on for
+/// a tapped tap-through key ("HKTT"), so that it never judges them again.
+const REPLAY_MARKER: i64 = 0x484B_5454;
+
+/// A held-back key event: a copy, kept until it goes to the applications or
+/// is dropped.
+struct HeldEvent(CFRetained<CGEvent>);
+
+// Safety: a CGEvent is a CF object, whose retain and release are
+// thread-safe. The copy is read only on the tap thread; the deadline watcher
+// at most drops it.
+unsafe impl Send for HeldEvent {}
+
+impl HeldEvent {
+    fn copy(event: &CGEvent) -> Option<Self> {
+        CGEvent::new_copy(Some(event)).map(HeldEvent)
+    }
+}
+
+/// The tap's part of tap-through hotkeys.
+struct MacTap {
+    hotkeys: TapThroughHotkeys,
+    shared: Arc<TapShared<Option<HeldEvent>>>,
+    report: TapReporter,
+}
+
+/// Send an event on through the tap, after this tap.
+fn post_through_tap(proxy: CGEventTapProxy, event: &CGEvent) {
+    unsafe { CGEvent::tap_post_event(proxy, Some(event)) };
+}
+
+extern "C" {
+    fn mach_absolute_time() -> u64;
+    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+    fn clock_gettime_nsec_np(clock_id: u32) -> u64;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct MachTimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
+/// `CLOCK_UPTIME_RAW` of <time.h>.
+const CLOCK_UPTIME_RAW: u32 = 8;
+
+/// How far an event's timestamp may lie from now to be taken as its time.
+const PLAUSIBLE_EVENT_AGE: u64 = 10_000_000_000;
+
+/// An event's time since boot, in nanoseconds of the uptime clock.
+/// `CGEventGetTimestamp` is documented in nanoseconds, but gives mach ticks
+/// on Apple silicon (about 41.67 ns each); the value is read as whichever of
+/// the two it is closer to now. An event stamped with neither (synthetic
+/// events carry 0) counts as now.
+fn event_time(event: &CGEvent) -> Duration {
+    let ts = CGEvent::timestamp(Some(event));
+    let (now_ticks, now_ns) = unsafe {
+        (
+            mach_absolute_time(),
+            clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
+        )
+    };
+    let off_ticks = now_ticks.abs_diff(ts);
+    let off_ns = now_ns.abs_diff(ts);
+    if off_ticks.min(off_ns) > PLAUSIBLE_EVENT_AGE {
+        return Duration::from_nanos(now_ns);
+    }
+    if off_ticks < off_ns {
+        let mut info = MachTimebaseInfo::default();
+        unsafe { mach_timebase_info(&mut info) };
+        if info.denom == 0 {
+            return Duration::from_nanos(ts);
+        }
+        let ns = u128::from(ts) * u128::from(info.numer) / u128::from(info.denom);
+        Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
+    } else {
+        Duration::from_nanos(ts)
+    }
+}
+
+impl CallbackCtx {
+    /// Judge a key event against the tap-through hotkeys. Returns whether
+    /// held-back events were just sent on (then the event at hand must
+    /// follow them, not overtake them), and what happens to the event.
+    fn tap_key(
+        &self,
+        proxy: CGEventTapProxy,
+        event: &CGEvent,
+        keycode: u16,
+        part: PressPart,
+        modifiers: Modifiers,
+        key: Option<Key>,
+    ) -> (bool, Current) {
+        let Some(tt) = &self.tap_through else {
+            return (false, Current::Undecided);
+        };
+        let matched = if part == PressPart::Down {
+            tap_through::lookup(&tt.hotkeys, modifiers, key)
+        } else {
+            None
+        };
+        let Ok(mut state) = tt.shared.state.lock() else {
+            return (false, Current::Undecided);
+        };
+        let outcome = state.on_key(
+            u32::from(keycode),
+            part,
+            matched,
+            (self.clock)(event),
+            Instant::now(),
+            || HeldEvent::copy(event),
+        );
+        // Reported under the lock, so a press's reports keep their order
+        // against the deadline watcher's.
+        for e in &outcome.events {
+            (tt.report)(*e);
+        }
+        drop(state);
+        if outcome.events.iter().any(|e| e.phase == TapPhase::Pressed) {
+            tt.shared.wake.notify_all();
+        }
+        let flushed = outcome.flush.is_some();
+        if let Some(f) = outcome.flush {
+            self.post_flushed(proxy, f);
+        }
+        (flushed, outcome.current)
+    }
+
+    /// A modifier change or a mouse button press: a held-back press goes
+    /// out ahead of it. Returns whether something was sent.
+    fn tap_other(&self, proxy: CGEventTapProxy, event: &CGEvent) -> bool {
+        let Some(tt) = &self.tap_through else {
+            return false;
+        };
+        let Ok(mut state) = tt.shared.state.lock() else {
+            return false;
+        };
+        let outcome = state.on_other_input((self.clock)(event));
+        for e in &outcome.events {
+            (tt.report)(*e);
+        }
+        drop(state);
+        match outcome.flush {
+            Some(f) => {
+                self.post_flushed(proxy, f);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Send held-back events on, marked as ours.
+    fn post_flushed(&self, proxy: CGEventTapProxy, flushed: Flushed<Option<HeldEvent>>) {
+        for held in flushed.events.into_iter().flatten() {
+            self.post_marked(proxy, &held.0);
+        }
+    }
+
+    /// Send a copy of `event` on, marked as ours.
+    fn repost(&self, proxy: CGEventTapProxy, event: &CGEvent) {
+        if let Some(copy) = CGEvent::new_copy(Some(event)) {
+            self.post_marked(proxy, &copy);
+        }
+    }
+
+    fn post_marked(&self, proxy: CGEventTapProxy, event: &CGEvent) {
+        CGEvent::set_integer_value_field(
+            Some(event),
+            CGEventField::EventSourceUserData,
+            REPLAY_MARKER,
+        );
+        (self.post)(proxy, event);
+    }
 }
 
 /// The callback function for the event tap
 ///
 /// Returns NULL to block the event, or the event pointer to pass it through.
 unsafe extern "C-unwind" fn event_tap_callback(
-    _proxy: CGEventTapProxy,
+    proxy: CGEventTapProxy,
     event_type: CGEventType,
     event: NonNull<CGEvent>,
     user_info: *mut c_void,
@@ -257,6 +465,20 @@ unsafe extern "C-unwind" fn event_tap_callback(
         // Key events may have been missed while disabled; forget per-press
         // decisions so they cannot apply to a later, unrelated press.
         ctx.presses.borrow_mut().forget_all();
+        // A press held back for a tap-through hotkey goes out as a tap
+        // rather than being lost.
+        if let Some(tt) = &ctx.tap_through {
+            let flushed = tt.shared.state.lock().ok().and_then(|mut state| {
+                let outcome = state.forget((ctx.clock)(event.as_ref()));
+                for e in &outcome.events {
+                    (tt.report)(*e);
+                }
+                outcome.flush
+            });
+            if let Some(flushed) = flushed {
+                ctx.post_flushed(proxy, flushed);
+            }
+        }
         // Reconcile modifiers: we may have missed events while disabled.
         if let Ok(mut state) = ctx.state.lock() {
             reconcile_modifiers(
@@ -270,7 +492,27 @@ unsafe extern "C-unwind" fn event_tap_callback(
     let cg_event = event.as_ref();
     let flags = CGEvent::flags(Some(cg_event));
 
+    // What this listener sent on for a tapped tap-through key: never judged
+    // again.
+    if CGEvent::integer_value_field(Some(cg_event), CGEventField::EventSourceUserData)
+        == REPLAY_MARKER
+    {
+        return event.as_ptr();
+    }
+
+    // A mouse button pressed while a tap-through key is held back: the key
+    // goes out first, as a tap. The click itself passes unchanged.
+    if matches!(
+        event_type,
+        CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown
+    ) {
+        ctx.tap_other(proxy, cg_event);
+    }
+
     let mut should_block = false;
+    // Held-back events were just sent on: the event at hand must follow
+    // them, so if it passes it goes as a copy behind them.
+    let mut follows_flush = false;
 
     if let Ok(mut state) = ctx.state.lock() {
         // Reconcile tracked modifiers against OS flags for non-FlagsChanged events.
@@ -322,11 +564,23 @@ unsafe extern "C-unwind" fn event_tap_callback(
                 } else {
                     PressPhase::Down
                 };
-                should_block = ctx.presses.borrow_mut().decide(
-                    keycode,
-                    phase,
-                    state.should_block(modifiers, key),
-                );
+                let part = if phase == PressPhase::Repeat {
+                    PressPart::Repeat
+                } else {
+                    PressPart::Down
+                };
+                let (flushed, current) =
+                    ctx.tap_key(proxy, cg_event, keycode, part, modifiers, key);
+                follows_flush = flushed;
+                should_block = match current {
+                    Current::Block => true,
+                    Current::Pass => false,
+                    Current::Undecided => ctx.presses.borrow_mut().decide(
+                        keycode,
+                        phase,
+                        state.should_block(modifiers, key),
+                    ),
+                };
 
                 let _ = state.event_sender.send(KeyEvent {
                     modifiers,
@@ -348,12 +602,19 @@ unsafe extern "C-unwind" fn event_tap_callback(
                     return event.as_ptr();
                 }
 
-                // Block the key-up iff its key-down was blocked
-                should_block = ctx.presses.borrow_mut().decide(
-                    keycode,
-                    PressPhase::Up,
-                    state.should_block(modifiers, key),
-                );
+                let (flushed, current) =
+                    ctx.tap_key(proxy, cg_event, keycode, PressPart::Up, modifiers, key);
+                follows_flush = flushed;
+                should_block = match current {
+                    Current::Block => true,
+                    Current::Pass => false,
+                    // Block the key-up iff its key-down was blocked
+                    Current::Undecided => ctx.presses.borrow_mut().decide(
+                        keycode,
+                        PressPhase::Up,
+                        state.should_block(modifiers, key),
+                    ),
+                };
 
                 let _ = state.event_sender.send(KeyEvent {
                     modifiers,
@@ -363,6 +624,10 @@ unsafe extern "C-unwind" fn event_tap_callback(
                 });
             }
             CGEventType::FlagsChanged => {
+                // A modifier change while a tap-through key is held back:
+                // the key goes out first, as a tap.
+                follows_flush = ctx.tap_other(proxy, cg_event);
+
                 let keycode = CGEvent::integer_value_field(
                     Some(cg_event),
                     CGEventField::KeyboardEventKeycode,
@@ -525,6 +790,13 @@ unsafe extern "C-unwind" fn event_tap_callback(
         }
     }
 
+    if follows_flush && !should_block {
+        // Sent on as a copy behind the held-back events; the original stops
+        // here.
+        ctx.repost(proxy, cg_event);
+        return std::ptr::null_mut();
+    }
+
     if should_block {
         // Block the event from reaching other applications
         std::ptr::null_mut()
@@ -539,6 +811,7 @@ fn run_event_tap(
     state: Arc<Mutex<ListenerState>>,
     running: Arc<AtomicBool>,
     init_tx: Sender<std::result::Result<TapRunLoop, String>>,
+    tap_through: Option<MacTap>,
 ) {
     // Event types we want to monitor
     let event_mask: CGEventMask = (1 << CGEventType::KeyDown.0)
@@ -557,6 +830,9 @@ fn run_event_tap(
         state: Arc::clone(&state),
         tap: Cell::new(None),
         presses: RefCell::new(PressBlocking::default()),
+        tap_through,
+        post: post_through_tap,
+        clock: event_time,
     }));
 
     let callback: CGEventTapCallBack = Some(event_tap_callback);
@@ -762,6 +1038,9 @@ mod tests {
             state: Arc::new(Mutex::new(ListenerState::new(tx, None))),
             tap: Cell::new(Some(NonNull::from(&**tap))),
             presses: RefCell::new(PressBlocking::default()),
+            tap_through: None,
+            post: post_through_tap,
+            clock: event_time,
         }
     }
 
@@ -882,6 +1161,9 @@ mod tests {
             state: Arc::new(Mutex::new(ListenerState::new(tx, Some(Arc::clone(&set))))),
             tap: Cell::new(None),
             presses: RefCell::new(PressBlocking::default()),
+            tap_through: None,
+            post: post_through_tap,
+            clock: event_time,
         };
         (ctx, rx, set)
     }
@@ -1096,6 +1378,9 @@ mod tests {
             state: Arc::new(Mutex::new(ListenerState::new(tx, None))),
             tap: Cell::new(None),
             presses: RefCell::new(PressBlocking::default()),
+            tap_through: None,
+            post: post_through_tap,
+            clock: event_time,
         };
         (ctx, rx)
     }
@@ -1193,5 +1478,271 @@ mod tests {
             ctx.state.lock().unwrap().current_modifiers,
             Modifiers::CTRL_LEFT
         );
+    }
+}
+
+#[cfg(test)]
+mod tap_through_tests {
+    use super::*;
+    use crate::tap_through::TapEvent;
+    use crate::types::Hotkey;
+
+    const VK_SPACE: u16 = 0x31;
+    const VK_A: u16 = 0x00;
+    const VK_SHIFT: u16 = 0x38;
+    const HOLD: Duration = Duration::from_millis(300);
+
+    /// What a test's tap sent on: keycode, key-down, autorepeat, marked.
+    type Posted = (u16, bool, bool, bool);
+
+    thread_local! {
+        static POSTED: RefCell<Vec<Posted>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn record_post(_proxy: CGEventTapProxy, event: &CGEvent) {
+        let keycode =
+            CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode) as u16;
+        let down = CGEvent::r#type(Some(event)) != CGEventType::KeyUp;
+        let repeat =
+            CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventAutorepeat) != 0;
+        let marked = CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUserData)
+            == REPLAY_MARKER;
+        POSTED.with(|p| p.borrow_mut().push((keycode, down, repeat, marked)));
+    }
+
+    fn posted() -> Vec<Posted> {
+        POSTED.with(|p| p.borrow_mut().drain(..).collect())
+    }
+
+    /// The test events carry their time in nanoseconds.
+    fn raw_clock(event: &CGEvent) -> Duration {
+        Duration::from_nanos(CGEvent::timestamp(Some(event)))
+    }
+
+    struct Rig {
+        ctx: CallbackCtx,
+        reports: Arc<Mutex<Vec<TapEvent>>>,
+    }
+
+    impl Rig {
+        fn new(tap_through: &str, blocking: &[&str]) -> Self {
+            posted();
+            let (tx, _rx) = mpsc::channel();
+            let blocking: BlockingHotkeys = Arc::new(Mutex::new(
+                blocking.iter().map(|h| h.parse().unwrap()).collect(),
+            ));
+            let hotkeys: TapThroughHotkeys = Arc::new(Mutex::new(HashMap::new()));
+            let hotkey: Hotkey = tap_through.parse().unwrap();
+            hotkeys.lock().unwrap().insert(hotkey, HOLD);
+            let reports = Arc::new(Mutex::new(Vec::new()));
+            let report: TapReporter = {
+                let reports = Arc::clone(&reports);
+                Arc::new(move |e| reports.lock().unwrap().push(e))
+            };
+            let ctx = CallbackCtx {
+                state: Arc::new(Mutex::new(ListenerState::new(tx, Some(blocking)))),
+                tap: Cell::new(None),
+                presses: RefCell::new(PressBlocking::default()),
+                tap_through: Some(MacTap {
+                    hotkeys,
+                    shared: Arc::new(TapShared::default()),
+                    report,
+                }),
+                post: record_post,
+                clock: raw_clock,
+            };
+            Self { ctx, reports }
+        }
+
+        fn phases(&self) -> Vec<TapPhase> {
+            self.reports
+                .lock()
+                .unwrap()
+                .drain(..)
+                .map(|e| e.phase)
+                .collect()
+        }
+
+        /// The deadline watcher's tick, long after every hold time.
+        fn hold_time_passes(&self) {
+            let tt = self.ctx.tap_through.as_ref().unwrap();
+            let mut state = tt.shared.state.lock().unwrap();
+            for e in state.on_deadline(Instant::now() + Duration::from_secs(60)) {
+                (tt.report)(e);
+            }
+        }
+
+        /// Deliver one event at `at_ms`; returns whether the original was
+        /// stopped.
+        fn send(
+            &self,
+            event_type: CGEventType,
+            keycode: u16,
+            autorepeat: bool,
+            flags: CGEventFlags,
+            at_ms: u64,
+        ) -> bool {
+            let event =
+                CGEvent::new_keyboard_event(None, keycode, event_type != CGEventType::KeyUp)
+                    .expect("keyboard event");
+            CGEvent::set_type(Some(&event), event_type);
+            CGEvent::set_flags(Some(&event), flags);
+            CGEvent::set_integer_value_field(
+                Some(&event),
+                CGEventField::KeyboardEventAutorepeat,
+                i64::from(autorepeat),
+            );
+            CGEvent::set_timestamp(Some(&event), at_ms * 1_000_000);
+            let returned = unsafe {
+                event_tap_callback(
+                    std::ptr::null_mut(),
+                    event_type,
+                    NonNull::from(&*event),
+                    &self.ctx as *const CallbackCtx as *mut c_void,
+                )
+            };
+            returned.is_null()
+        }
+
+        fn key(&self, keycode: u16, part: PressPart, at_ms: u64) -> bool {
+            let event_type = if part == PressPart::Up {
+                CGEventType::KeyUp
+            } else {
+                CGEventType::KeyDown
+            };
+            self.send(
+                event_type,
+                keycode,
+                part == PressPart::Repeat,
+                CGEventFlags::empty(),
+                at_ms,
+            )
+        }
+    }
+
+    use PressPart::{Down, Repeat, Up};
+
+    #[test]
+    fn a_tapped_space_reaches_the_app_with_its_repeats_in_order() {
+        let rig = Rig::new("Space", &[]);
+        assert!(rig.key(VK_SPACE, Down, 0), "the key-down is held back");
+        assert!(rig.key(VK_SPACE, Repeat, 225), "so is its repeat");
+        assert!(posted().is_empty());
+        assert!(
+            rig.key(VK_SPACE, Up, 240),
+            "the original key-up follows as a copy"
+        );
+        assert_eq!(
+            posted(),
+            vec![
+                (VK_SPACE, true, false, true),
+                (VK_SPACE, true, true, true),
+                (VK_SPACE, false, false, true),
+            ]
+        );
+        assert_eq!(rig.phases(), vec![TapPhase::Pressed, TapPhase::Tapped]);
+    }
+
+    #[test]
+    fn a_held_space_never_reaches_the_app() {
+        let rig = Rig::new("Space", &[]);
+        assert!(rig.key(VK_SPACE, Down, 0));
+        rig.hold_time_passes();
+        assert!(rig.key(VK_SPACE, Repeat, 330));
+        assert!(rig.key(VK_SPACE, Up, 1500));
+        assert!(posted().is_empty());
+        assert_eq!(
+            rig.phases(),
+            vec![TapPhase::Pressed, TapPhase::Held, TapPhase::Released]
+        );
+    }
+
+    #[test]
+    fn another_key_sends_the_held_back_space_ahead_of_it() {
+        let rig = Rig::new("Space", &[]);
+        assert!(rig.key(VK_SPACE, Down, 0));
+        assert!(rig.key(VK_A, Down, 50), "A follows as a copy behind Space");
+        assert_eq!(
+            posted(),
+            vec![(VK_SPACE, true, false, true), (VK_A, true, false, true)]
+        );
+        // From here on both keys pass as they come.
+        assert!(!rig.key(VK_A, Up, 80));
+        assert!(!rig.key(VK_SPACE, Up, 120));
+        assert!(posted().is_empty());
+        assert_eq!(rig.phases(), vec![TapPhase::Pressed, TapPhase::Tapped]);
+    }
+
+    #[test]
+    fn a_modifier_change_sends_the_held_back_space_ahead_of_it() {
+        let rig = Rig::new("Space", &[]);
+        assert!(rig.key(VK_SPACE, Down, 0));
+        assert!(rig.send(
+            CGEventType::FlagsChanged,
+            VK_SHIFT,
+            false,
+            CGEventFlags::MaskShift,
+            40
+        ));
+        assert_eq!(
+            posted(),
+            vec![(VK_SPACE, true, false, true), (VK_SHIFT, true, false, true)]
+        );
+        assert_eq!(rig.phases(), vec![TapPhase::Pressed, TapPhase::Tapped]);
+    }
+
+    #[test]
+    fn a_combination_that_doesnt_match_passes_untouched() {
+        let rig = Rig::new("Ctrl+Space", &[]);
+        assert!(!rig.key(VK_SPACE, Down, 0));
+        assert!(!rig.key(VK_SPACE, Up, 50));
+        assert!(posted().is_empty());
+        assert!(rig.phases().is_empty());
+    }
+
+    #[test]
+    fn what_the_tap_sent_on_is_never_judged_again() {
+        // Even a blocking hotkey lets our own copies through.
+        let rig = Rig::new("F5", &["Space"]);
+        let event = CGEvent::new_keyboard_event(None, VK_SPACE, true).unwrap();
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            CGEventField::EventSourceUserData,
+            REPLAY_MARKER,
+        );
+        let returned = unsafe {
+            event_tap_callback(
+                std::ptr::null_mut(),
+                CGEventType::KeyDown,
+                NonNull::from(&*event),
+                &rig.ctx as *const CallbackCtx as *mut c_void,
+            )
+        };
+        assert!(!returned.is_null());
+    }
+
+    fn assert_near_uptime(event: &CGEvent, what: &str) {
+        let read = event_time(event);
+        let uptime = Duration::from_nanos(unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) });
+        let gap = read.abs_diff(uptime);
+        assert!(
+            gap < Duration::from_secs(1),
+            "{what}: event_time {read:?} vs uptime {uptime:?}"
+        );
+    }
+
+    #[test]
+    fn event_time_reads_the_timestamp_on_the_uptime_clock() {
+        // Stamped in mach ticks (Apple silicon's real events), in
+        // nanoseconds (Intel's, and the documentation's), or not at all
+        // (synthetic events): every reading lands on the uptime clock.
+        let event = CGEvent::new_keyboard_event(None, VK_A, true).unwrap();
+        assert_near_uptime(&event, "unstamped");
+        CGEvent::set_timestamp(Some(&event), unsafe { mach_absolute_time() });
+        assert_near_uptime(&event, "mach ticks");
+        CGEvent::set_timestamp(Some(&event), unsafe {
+            clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        });
+        assert_near_uptime(&event, "nanoseconds");
     }
 }

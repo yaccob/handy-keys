@@ -1,9 +1,11 @@
 //! Windows low-level keyboard hook implementation
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -12,8 +14,8 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
-    VK_RSHIFT, VK_RWIN,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -28,9 +30,133 @@ use crate::error::Result;
 use crate::platform::state::{
     release_events, stale_modifiers, swallow_modifier_event, BlockingHotkeys, RECONCILABLE,
 };
+use crate::tap_through::{
+    self, Current, Flushed, Outcome, PressPart, TapConfig, TapPhase, TapReporter, TapShared,
+    TapThroughHotkeys,
+};
 use crate::types::{Key, KeyEvent, Modifiers};
 
 use super::keycode::{is_altgr_phantom_ctrl, map_key, vk_to_modifier};
+
+/// dwExtraInfo marker stamped on the key events sent on for a tapped
+/// tap-through key, so the keyboard hook passes them through untouched
+/// ("HKTT" in ASCII).
+const REPLAY_EXTRA_INFO: usize = 0x484B_5454;
+
+/// A held-back key event, as needed to send it again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldKey {
+    vk: u16,
+    scan: u32,
+    extended: bool,
+    is_key_down: bool,
+}
+
+/// The hook's part of tap-through hotkeys.
+struct WinTap {
+    hotkeys: TapThroughHotkeys,
+    shared: Arc<TapShared<HeldKey>>,
+    report: TapReporter,
+}
+
+/// Which part of a press a key event is. Windows marks no autorepeat, so a
+/// key-down of a key already down is one.
+fn press_part(down_keys: &mut HashSet<u16>, vk: u16, is_key_down: bool) -> PressPart {
+    if !is_key_down {
+        down_keys.remove(&vk);
+        PressPart::Up
+    } else if down_keys.insert(vk) {
+        PressPart::Down
+    } else {
+        PressPart::Repeat
+    }
+}
+
+/// The inputs that send `keys` on, marked as ours.
+fn replay_inputs(keys: &[HeldKey]) -> Vec<INPUT> {
+    keys.iter()
+        .map(|k| {
+            let mut flags = KEYBD_EVENT_FLAGS(0);
+            if k.extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            if !k.is_key_down {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(k.vk),
+                        wScan: k.scan as u16,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: REPLAY_EXTRA_INFO,
+                    },
+                },
+            }
+        })
+        .collect()
+}
+
+/// Send key events on. Must be called outside the HOOK_CONTEXT borrow: the
+/// injected events re-enter the hook (where the marker passes them).
+fn send_replay(keys: &[HeldKey]) {
+    if keys.is_empty() {
+        return;
+    }
+    let inputs = replay_inputs(keys);
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
+        // UIPI: the window in front runs with higher rights. The tapped key
+        // is lost; nothing better can be done from here.
+        eprintln!(
+            "handy-keys: sending a tapped key on failed ({sent} of {})",
+            inputs.len()
+        );
+    }
+}
+
+impl WinTap {
+    /// Apply one key event; reports go out under the lock, in order.
+    fn on_key(
+        &self,
+        key_id: u16,
+        part: PressPart,
+        matched: Option<(crate::types::Hotkey, Duration)>,
+        ts: Duration,
+        held: HeldKey,
+    ) -> Outcome<HeldKey> {
+        let Ok(mut state) = self.shared.state.lock() else {
+            return Outcome {
+                flush: None,
+                current: Current::Undecided,
+                events: Vec::new(),
+            };
+        };
+        let outcome = state.on_key(u32::from(key_id), part, matched, ts, Instant::now(), || {
+            held
+        });
+        for e in &outcome.events {
+            (self.report)(*e);
+        }
+        drop(state);
+        if outcome.events.iter().any(|e| e.phase == TapPhase::Pressed) {
+            self.shared.wake.notify_all();
+        }
+        outcome
+    }
+
+    /// A modifier change or a mouse button: a held-back press goes first.
+    fn on_other_input(&self, ts: Duration) -> Option<Flushed<HeldKey>> {
+        let mut state = self.shared.state.lock().ok()?;
+        let outcome = state.on_other_input(ts);
+        for e in &outcome.events {
+            (self.report)(*e);
+        }
+        outcome.flush
+    }
+}
 
 const HOOK_LOOP_TIMEOUT_MS: u32 = 10;
 
@@ -107,6 +233,12 @@ struct HookContext {
     /// GetAsyncKeyState reports these keys as up for as long as they are
     /// held. Reconciliation counts them as held instead (cjpais/Handy#2398).
     swallowed_modifiers: Modifiers,
+    /// Tap-through hotkeys, when the listener applies them.
+    tap_through: Option<WinTap>,
+    /// Non-modifier keys down, to tell an autorepeat from a fresh press.
+    down_keys: HashSet<u16>,
+    /// Key events to send on after the hook returns (outside the borrow).
+    replay: Vec<HeldKey>,
 }
 
 thread_local! {
@@ -409,11 +541,27 @@ pub(crate) struct WindowsListenerState {
 }
 
 /// Spawn a Windows low-level keyboard hook listener
-pub(crate) fn spawn(blocking_hotkeys: Option<BlockingHotkeys>) -> Result<WindowsListenerState> {
+pub(crate) fn spawn(
+    blocking_hotkeys: Option<BlockingHotkeys>,
+    tap: Option<TapConfig>,
+) -> Result<WindowsListenerState> {
     let (tx, rx) = mpsc::channel();
     let running = Arc::new(AtomicBool::new(true));
     let thread_running = Arc::clone(&running);
     let thread_blocking = blocking_hotkeys.clone();
+    let tap_through = tap.map(|config| {
+        let shared = Arc::new(TapShared::default());
+        tap_through::spawn_deadline_watcher(
+            Arc::clone(&shared),
+            Arc::clone(&running),
+            Arc::clone(&config.report),
+        );
+        WinTap {
+            hotkeys: config.hotkeys,
+            shared,
+            report: config.report,
+        }
+    });
 
     let handle = thread::spawn(move || {
         // Initialize thread-local hook context
@@ -425,6 +573,9 @@ pub(crate) fn spawn(blocking_hotkeys: Option<BlockingHotkeys>) -> Result<Windows
                 altgr_phantom_ctrl: false,
                 menu_mask_sent: false,
                 swallowed_modifiers: Modifiers::empty(),
+                tap_through,
+                down_keys: HashSet::new(),
+                replay: Vec::new(),
             });
         });
 
@@ -561,6 +712,19 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 return;
             }
 
+            // What we sent on for a tapped tap-through key: its original was
+            // judged already.
+            if kb_struct.dwExtraInfo == REPLAY_EXTRA_INFO {
+                return;
+            }
+            let ts = Duration::from_millis(u64::from(kb_struct.time));
+            let this_key = HeldKey {
+                vk: vk_code,
+                scan: kb_struct.scanCode,
+                extended: is_extended,
+                is_key_down,
+            };
+
             // On AltGr layouts Windows synthesizes a Left Ctrl press/release
             // around every Right Alt event (captured live on UK layout:
             // identical timestamps, scancode 0x21D). Drop it entirely — no
@@ -573,6 +737,12 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
 
             // Check if this is a modifier key
             if let Some(modifier) = vk_to_modifier(vk_code) {
+                // A modifier change while a tap-through key is held back:
+                // the key goes out first, as a tap.
+                let flushed = ctx
+                    .tap_through
+                    .as_ref()
+                    .and_then(|tt| tt.on_other_input(ts));
                 let prev_modifiers = ctx.current_modifiers;
 
                 // Update modifier state
@@ -623,6 +793,15 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 if !ctx.current_modifiers.intersects(MENU_MODIFIERS) {
                     ctx.menu_mask_sent = false;
                 }
+
+                if let Some(flushed) = flushed {
+                    ctx.replay.extend(flushed.events);
+                    if !should_block {
+                        // It follows the held-back key as a copy.
+                        ctx.replay.push(this_key);
+                        should_block = true;
+                    }
+                }
             } else {
                 // Non-modifier key: reconcile tracked modifiers against the
                 // physical keyboard first, so a key-up missed during a secure
@@ -633,12 +812,37 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 reconcile_modifiers(ctx);
 
                 if let Some(key) = map_key(vk_code, scan_code, is_extended) {
+                    let part = press_part(&mut ctx.down_keys, vk_code, is_key_down);
+                    let outcome = ctx.tap_through.as_ref().map(|tt| {
+                        let matched = if part == PressPart::Down {
+                            tap_through::lookup(&tt.hotkeys, ctx.current_modifiers, Some(key))
+                        } else {
+                            None
+                        };
+                        tt.on_key(vk_code, part, matched, ts, this_key)
+                    });
+                    let (flushed, current) = match outcome {
+                        Some(o) => (o.flush, o.current),
+                        None => (None, Current::Undecided),
+                    };
                     // Regular key event
-                    should_block = should_block_hotkey(
-                        &ctx.blocking_hotkeys,
-                        ctx.current_modifiers,
-                        Some(key),
-                    );
+                    should_block = match current {
+                        Current::Block => true,
+                        Current::Pass => false,
+                        Current::Undecided => should_block_hotkey(
+                            &ctx.blocking_hotkeys,
+                            ctx.current_modifiers,
+                            Some(key),
+                        ),
+                    };
+                    if let Some(flushed) = flushed {
+                        ctx.replay.extend(flushed.events);
+                        if !should_block {
+                            // It follows the held-back key as a copy.
+                            ctx.replay.push(this_key);
+                            should_block = true;
+                        }
+                    }
 
                     // The shell can no longer see the key we are about to
                     // swallow; without a substitute, releasing Win/Alt would
@@ -664,6 +868,14 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
     if needs_mask {
         send_menu_mask();
     }
+    let replay = HOOK_CONTEXT.with(|ctx_cell| {
+        ctx_cell
+            .borrow_mut()
+            .as_mut()
+            .map(|ctx| std::mem::take(&mut ctx.replay))
+            .unwrap_or_default()
+    });
+    send_replay(&replay);
 
     if should_block {
         // Return non-zero to block the event from propagating
@@ -1104,6 +1316,9 @@ mod tests {
             altgr_phantom_ctrl: false,
             menu_mask_sent: true,
             swallowed_modifiers: Modifiers::empty(),
+            tap_through: None,
+            down_keys: HashSet::new(),
+            replay: Vec::new(),
         };
         reconcile_modifiers(&mut ctx);
         assert_eq!(ctx.current_modifiers, Modifiers::empty());
@@ -1129,6 +1344,9 @@ mod tests {
             altgr_phantom_ctrl: false,
             menu_mask_sent: false,
             swallowed_modifiers: Modifiers::OPT_LEFT,
+            tap_through: None,
+            down_keys: HashSet::new(),
+            replay: Vec::new(),
         };
         reconcile_modifiers(&mut ctx);
         assert_eq!(ctx.current_modifiers, Modifiers::OPT_LEFT);
@@ -1148,6 +1366,9 @@ mod tests {
             altgr_phantom_ctrl: false,
             menu_mask_sent: false,
             swallowed_modifiers: Modifiers::OPT_LEFT,
+            tap_through: None,
+            down_keys: HashSet::new(),
+            replay: Vec::new(),
         };
         reconcile_modifiers(&mut ctx);
         assert_eq!(ctx.current_modifiers, Modifiers::OPT_LEFT);
@@ -1169,6 +1390,9 @@ mod tests {
                 altgr_phantom_ctrl: false,
                 menu_mask_sent: false,
                 swallowed_modifiers: Modifiers::OPT_LEFT,
+                tap_through: None,
+                down_keys: HashSet::new(),
+                replay: Vec::new(),
             });
         });
         reconcile_modifiers_in_context();
@@ -1194,5 +1418,59 @@ mod tests {
             adoptable_modifiers(tracked, physical, true),
             Modifiers::empty()
         );
+    }
+}
+
+#[cfg(test)]
+mod tap_through_tests {
+    use super::*;
+
+    #[test]
+    fn a_key_down_of_a_key_already_down_is_an_autorepeat() {
+        let mut down = HashSet::new();
+        assert_eq!(press_part(&mut down, 0x20, true), PressPart::Down);
+        assert_eq!(press_part(&mut down, 0x20, true), PressPart::Repeat);
+        assert_eq!(press_part(&mut down, 0x20, true), PressPart::Repeat);
+        assert_eq!(press_part(&mut down, 0x20, false), PressPart::Up);
+        assert_eq!(press_part(&mut down, 0x20, true), PressPart::Down);
+    }
+
+    #[test]
+    fn replayed_keys_are_marked_and_keep_their_direction_and_extension() {
+        let keys = [
+            HeldKey {
+                vk: 0x20,
+                scan: 0x39,
+                extended: false,
+                is_key_down: true,
+            },
+            HeldKey {
+                vk: 0x20,
+                scan: 0x39,
+                extended: false,
+                is_key_down: true,
+            },
+            HeldKey {
+                vk: 0x2E,
+                scan: 0x53,
+                extended: true,
+                is_key_down: false,
+            },
+        ];
+        let inputs = replay_inputs(&keys);
+        assert_eq!(inputs.len(), 3);
+        for (input, key) in inputs.iter().zip(keys.iter()) {
+            let ki = unsafe { input.Anonymous.ki };
+            assert_eq!(ki.wVk, VIRTUAL_KEY(key.vk));
+            assert_eq!(u32::from(ki.wScan), key.scan);
+            assert_eq!(ki.dwExtraInfo, REPLAY_EXTRA_INFO);
+            assert_eq!((ki.dwFlags & KEYEVENTF_KEYUP).0 != 0, !key.is_key_down);
+            assert_eq!((ki.dwFlags & KEYEVENTF_EXTENDEDKEY).0 != 0, key.extended);
+        }
+    }
+
+    #[test]
+    fn the_replay_marker_differs_from_the_menu_mask() {
+        assert_ne!(REPLAY_EXTRA_INFO, MENU_MASK_EXTRA_INFO);
     }
 }

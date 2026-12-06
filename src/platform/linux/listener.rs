@@ -52,6 +52,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use evdev::raw_stream::RawDevice;
 use evdev::uinput::VirtualDevice;
@@ -63,6 +64,10 @@ use evdev::{
 use crate::error::{Error, Result};
 use crate::platform::state::{release_events, stale_modifiers, RECONCILABLE};
 use crate::platform::state::{BlockingHotkeys, ListenerState};
+use crate::tap_through::{
+    self, Current, Flushed, KeyRepeat, PressPart, TapConfig, TapPhase, TapReporter, TapShared,
+    TapThroughHotkeys,
+};
 use crate::types::{Key, KeyEvent, Modifiers};
 
 use super::keycode::{key_code_to_key, key_code_to_modifier};
@@ -129,6 +134,58 @@ struct LinuxState {
     /// even if a matching hotkey was registered mid-hold — otherwise the
     /// compositor would see a press with no release and stick the key.
     blocked_modifiers: Modifiers,
+    /// Tap-through hotkeys, when the listener applies them.
+    tap: Option<LinuxTap>,
+    /// Tapped keys to send on through another device's clone than the one
+    /// being drained (two keyboards at once); sent after the drain.
+    cross_replay: Vec<(PathBuf, Vec<InputEvent>)>,
+}
+
+/// The listener's part of tap-through hotkeys. A held-back event is kept as
+/// the path of the device it came from: a tapped key is sent on through
+/// that device's clone, rebuilt as presses (see [`replay_events`]).
+struct LinuxTap {
+    hotkeys: TapThroughHotkeys,
+    shared: Arc<TapShared<PathBuf>>,
+    report: TapReporter,
+    repeat: KeyRepeat,
+}
+
+/// What happens to a key event, and what goes out ahead of it.
+#[derive(Debug, Default)]
+struct KeyVerdict {
+    /// Withhold the event from the clone.
+    block: bool,
+    /// A tapped key to send on first: the device whose clone carries it, and
+    /// its events, each its own frame.
+    replay: Option<(PathBuf, Vec<InputEvent>)>,
+}
+
+/// The events that send a tapped key on as `presses` presses. The desktop
+/// makes the repeats the applications see, so a held key-down sent on would
+/// repeat again there: the key goes down and up `presses - 1` times and down
+/// once more, and the event that ended the wait (its key-up, or another key)
+/// follows.
+fn replay_events(code: u16, presses: u32) -> Vec<InputEvent> {
+    let mut events = Vec::new();
+    for i in 0..presses.max(1) {
+        if i > 0 {
+            events.push(InputEvent::new(EventType::KEY.0, code, KEY_RELEASED));
+        }
+        events.push(InputEvent::new(EventType::KEY.0, code, KEY_PRESSED));
+    }
+    events
+}
+
+impl LinuxTap {
+    /// The events and device for a flushed press.
+    fn replay(&self, flushed: Flushed<PathBuf>) -> Option<(PathBuf, Vec<InputEvent>)> {
+        let device = flushed.events.into_iter().next()?;
+        let desktop = self.repeat.lock().ok().and_then(|r| *r);
+        let presses = tap_through::tap_press_count(flushed.held_for, flushed.repeats, desktop);
+        let code = u16::try_from(flushed.key_id).ok()?;
+        Some((device, replay_events(code, presses)))
+    }
 }
 
 /// An input device the listener is reading.
@@ -173,7 +230,10 @@ pub(crate) struct LinuxListenerState {
 /// `/dev/uinput` is not writable — reported with the fix in the error
 /// message — so a caller can tell hotkeys will actually work before this
 /// returns Ok.
-pub(crate) fn spawn(blocking_hotkeys: Option<BlockingHotkeys>) -> Result<LinuxListenerState> {
+pub(crate) fn spawn(
+    blocking_hotkeys: Option<BlockingHotkeys>,
+    tap: Option<TapConfig>,
+) -> Result<LinuxListenerState> {
     let mut grab = blocking_hotkeys.as_ref().map(|_| GrabConfig {
         own_outputs: HashSet::new(),
     });
@@ -191,18 +251,37 @@ pub(crate) fn spawn(blocking_hotkeys: Option<BlockingHotkeys>) -> Result<LinuxLi
     })?;
     let devices = open_capturable_devices(&mut grab)?;
 
+    let running = Arc::new(AtomicBool::new(true));
+    let thread_running = Arc::clone(&running);
+
+    // Tap-through needs the grab: an event of a device read without one has
+    // already reached the desktop.
+    let tap = tap.filter(|_| grab.is_some()).map(|config| {
+        let shared = Arc::new(TapShared::default());
+        tap_through::spawn_deadline_watcher(
+            Arc::clone(&shared),
+            Arc::clone(&running),
+            Arc::clone(&config.report),
+        );
+        LinuxTap {
+            hotkeys: config.hotkeys,
+            shared,
+            report: config.report,
+            repeat: config.repeat,
+        }
+    });
+
     let (tx, rx) = mpsc::channel();
     let mut state = LinuxState {
         listener: ListenerState::new(tx, blocking_hotkeys.clone()),
         blocked_keys: HashSet::new(),
         blocked_modifiers: Modifiers::empty(),
+        tap,
+        cross_replay: Vec::new(),
     };
     // Adopt modifiers physically held right now (e.g. the listener was
     // started from a hotkey press) so they ride along on the next event.
     state.listener.current_modifiers = physical_modifiers(&devices);
-
-    let running = Arc::new(AtomicBool::new(true));
-    let thread_running = Arc::clone(&running);
 
     let handle = thread::spawn(move || {
         run_loop(devices, inotify, grab, state, thread_running);
@@ -607,6 +686,12 @@ fn run_loop(
                 Err(_) => dead.push(i), // ENODEV: device unplugged
             }
         }
+        // Tapped keys of one keyboard that another keyboard's input set off.
+        for (path, events) in std::mem::take(&mut state.cross_replay) {
+            if let Some(device) = devices.iter_mut().find(|d| d.path == path) {
+                emit_frames(&mut device.output, &device.path, &events);
+            }
+        }
 
         if !dead.is_empty() {
             for i in dead.into_iter().rev() {
@@ -683,12 +768,23 @@ fn drain_device(
                             // During a resync the event is unreliable for
                             // state tracking (and for a block decision), but
                             // the user really typed it: forward it.
-                            let block = if device.resyncing {
-                                false
+                            let verdict = if device.resyncing {
+                                KeyVerdict::default()
                             } else {
-                                process_key(state, code, value)
+                                let ts = event
+                                    .timestamp()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default();
+                                process_key_at(state, code, value, ts, &device.path)
                             };
-                            if !block && device.output.is_some() {
+                            if let Some((path, events)) = verdict.replay {
+                                if path == device.path {
+                                    emit_frames(&mut device.output, &device.path, &events);
+                                } else {
+                                    state.cross_replay.push((path, events));
+                                }
+                            }
+                            if !verdict.block && device.output.is_some() {
                                 device.pending.push(event);
                             }
                         }
@@ -721,10 +817,111 @@ fn drain_device(
     Ok(needs_reconcile)
 }
 
-/// Translate one kernel key event into the cross-platform KeyEvent stream.
-/// Returns whether a grabbed device must withhold this event from its
-/// clone (it matched a blocking hotkey, or completes one that did).
+/// Send events on through a grabbed device's clone, each its own frame, so
+/// a key's quick downs and ups are never merged into one.
+fn emit_frames(output: &mut Option<VirtualDevice>, path: &Path, events: &[InputEvent]) {
+    let Some(output) = output else {
+        return;
+    };
+    for event in events {
+        if let Err(e) = output.emit(std::slice::from_ref(event)) {
+            eprintln!(
+                "handy-keys: failed to send a tapped key on for {}: {e}",
+                path.display()
+            );
+            return;
+        }
+    }
+}
+
+/// [`process_key_at`] without tap-through context.
+#[cfg(test)]
 fn process_key(state: &mut LinuxState, code: KeyCode, value: i32) -> bool {
+    process_key_at(state, code, value, Duration::ZERO, Path::new("")).block
+}
+
+impl LinuxState {
+    /// Judge a key event against the tap-through hotkeys.
+    fn tap_key(
+        &mut self,
+        code: KeyCode,
+        value: i32,
+        key: Key,
+        ts: Duration,
+        device: &Path,
+        verdict: &mut KeyVerdict,
+    ) -> Current {
+        let Some(tap) = &self.tap else {
+            return Current::Undecided;
+        };
+        let part = match value {
+            KEY_PRESSED => PressPart::Down,
+            KEY_AUTOREPEAT => PressPart::Repeat,
+            _ => PressPart::Up,
+        };
+        let matched = if part == PressPart::Down {
+            tap_through::lookup(&tap.hotkeys, self.listener.current_modifiers, Some(key))
+        } else {
+            None
+        };
+        let Ok(mut shared) = tap.shared.state.lock() else {
+            return Current::Undecided;
+        };
+        let outcome = shared.on_key(u32::from(code.0), part, matched, ts, Instant::now(), || {
+            device.to_path_buf()
+        });
+        for e in &outcome.events {
+            (tap.report)(*e);
+        }
+        drop(shared);
+        if outcome.events.iter().any(|e| e.phase == TapPhase::Pressed) {
+            tap.shared.wake.notify_all();
+        }
+        verdict.replay = outcome.flush.and_then(|f| tap.replay(f));
+        outcome.current
+    }
+
+    /// A modifier change or a mouse button: a held-back key goes first.
+    fn tap_other(&mut self, ts: Duration, verdict: &mut KeyVerdict) {
+        let Some(tap) = &self.tap else {
+            return;
+        };
+        let Ok(mut shared) = tap.shared.state.lock() else {
+            return;
+        };
+        let outcome = shared.on_other_input(ts);
+        for e in &outcome.events {
+            (tap.report)(*e);
+        }
+        drop(shared);
+        verdict.replay = outcome.flush.and_then(|f| tap.replay(f));
+    }
+}
+
+/// Translate one kernel key event into the cross-platform KeyEvent stream.
+/// Decides whether a grabbed device must withhold this event from its
+/// clone (it matched a blocking hotkey, or completes one that did, or is
+/// held back for a tap-through hotkey), and what goes out ahead of it.
+fn process_key_at(
+    state: &mut LinuxState,
+    code: KeyCode,
+    value: i32,
+    ts: Duration,
+    device: &Path,
+) -> KeyVerdict {
+    let mut verdict = KeyVerdict::default();
+    verdict.block = process_key_inner(state, code, value, ts, device, &mut verdict);
+    verdict
+}
+
+fn process_key_inner(
+    state: &mut LinuxState,
+    code: KeyCode,
+    value: i32,
+    ts: Duration,
+    device: &Path,
+    verdict: &mut KeyVerdict,
+) -> bool {
     let is_key_down = match value {
         KEY_RELEASED => false,
         // Autorepeat maps to a repeated key-down, matching the other
@@ -750,6 +947,8 @@ fn process_key(state: &mut LinuxState, code: KeyCode, value: i32) -> bool {
         // the same modifier produce duplicate presses).
         let changed = state.listener.current_modifiers != prev_modifiers;
         if changed {
+            // A held-back tap-through key goes out ahead of the change.
+            state.tap_other(ts, verdict);
             let _ = state.listener.event_sender.send(KeyEvent {
                 modifiers: state.listener.current_modifiers,
                 key: None,
@@ -786,22 +985,44 @@ fn process_key(state: &mut LinuxState, code: KeyCode, value: i32) -> bool {
         return false;
     };
 
+    let tap_current = if matches!(
+        key,
+        Key::MouseLeft | Key::MouseRight | Key::MouseMiddle | Key::MouseX1 | Key::MouseX2
+    ) {
+        if value == KEY_PRESSED {
+            state.tap_other(ts, verdict);
+        }
+        Current::Undecided
+    } else {
+        state.tap_key(code, value, key, ts, device, verdict)
+    };
+
     // The press decides; repeats and the release follow it, so the
     // re-injected stream never carries an orphan repeat or key-up.
-    let block = match value {
-        KEY_PRESSED => {
-            let block = state
-                .listener
-                .should_block(state.listener.current_modifiers, Some(key));
-            if block {
-                state.blocked_keys.insert(code);
-            } else {
-                state.blocked_keys.remove(&code);
-            }
-            block
+    let block = match tap_current {
+        Current::Block => {
+            state.blocked_keys.remove(&code);
+            true
         }
-        KEY_AUTOREPEAT => state.blocked_keys.contains(&code),
-        _ => state.blocked_keys.remove(&code),
+        Current::Pass => {
+            state.blocked_keys.remove(&code);
+            false
+        }
+        Current::Undecided => match value {
+            KEY_PRESSED => {
+                let block = state
+                    .listener
+                    .should_block(state.listener.current_modifiers, Some(key));
+                if block {
+                    state.blocked_keys.insert(code);
+                } else {
+                    state.blocked_keys.remove(&code);
+                }
+                block
+            }
+            KEY_AUTOREPEAT => state.blocked_keys.contains(&code),
+            _ => state.blocked_keys.remove(&code),
+        },
     };
 
     // Only report left/right clicks when modifiers are held, to avoid
@@ -945,8 +1166,118 @@ mod tests {
             listener: ListenerState::new(tx, Some(Arc::clone(&blocking))),
             blocked_keys: HashSet::new(),
             blocked_modifiers: Modifiers::empty(),
+            tap: None,
+            cross_replay: Vec::new(),
         };
         (state, rx, blocking)
+    }
+
+    /// A state with Space as a tap-through hotkey held for 300 ms, and the
+    /// reports it makes.
+    fn tap_state(
+        desktop_repeat: Option<(Duration, Duration)>,
+    ) -> (LinuxState, Arc<Mutex<Vec<TapPhase>>>) {
+        let (mut state, _rx, _) = state_and_receiver_with(&[]);
+        let hotkeys: TapThroughHotkeys = Arc::new(Mutex::new(Default::default()));
+        hotkeys
+            .lock()
+            .unwrap()
+            .insert("Space".parse().unwrap(), Duration::from_millis(300));
+        let phases = Arc::new(Mutex::new(Vec::new()));
+        let report: TapReporter = {
+            let phases = Arc::clone(&phases);
+            Arc::new(move |e: crate::tap_through::TapEvent| phases.lock().unwrap().push(e.phase))
+        };
+        state.tap = Some(LinuxTap {
+            hotkeys,
+            shared: Arc::new(TapShared::default()),
+            report,
+            repeat: Arc::new(Mutex::new(desktop_repeat)),
+        });
+        (state, phases)
+    }
+
+    fn at(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    fn kinds(events: &[InputEvent]) -> Vec<(u16, i32)> {
+        events.iter().map(|e| (e.code(), e.value())).collect()
+    }
+
+    #[test]
+    fn a_tapped_space_goes_on_through_its_keyboards_clone() {
+        let (mut state, phases) = tap_state(None);
+        let kbd = Path::new("/dev/input/event3");
+        let down = process_key_at(&mut state, KeyCode::KEY_SPACE, KEY_PRESSED, at(0), kbd);
+        assert!(down.block);
+        assert!(down.replay.is_none());
+        let up = process_key_at(&mut state, KeyCode::KEY_SPACE, KEY_RELEASED, at(100), kbd);
+        assert!(!up.block, "the key-up follows the replayed press");
+        let (path, events) = up.replay.expect("the press goes on");
+        assert_eq!(path, kbd);
+        assert_eq!(kinds(&events), vec![(KeyCode::KEY_SPACE.0, KEY_PRESSED)]);
+        assert_eq!(
+            *phases.lock().unwrap(),
+            vec![TapPhase::Pressed, TapPhase::Tapped]
+        );
+    }
+
+    #[test]
+    fn a_longer_tap_types_what_the_desktop_would_have_repeated() {
+        let (mut state, _) = tap_state(Some((at(200), at(50))));
+        let kbd = Path::new("/dev/input/event3");
+        process_key_at(&mut state, KeyCode::KEY_SPACE, KEY_PRESSED, at(0), kbd);
+        process_key_at(&mut state, KeyCode::KEY_SPACE, KEY_AUTOREPEAT, at(250), kbd);
+        let up = process_key_at(&mut state, KeyCode::KEY_SPACE, KEY_RELEASED, at(290), kbd);
+        let (_, events) = up.replay.expect("the press goes on");
+        // Repeats at 200 and 250: three presses, the last one's key-up is
+        // the real one.
+        let space = KeyCode::KEY_SPACE.0;
+        assert_eq!(
+            kinds(&events),
+            vec![
+                (space, KEY_PRESSED),
+                (space, KEY_RELEASED),
+                (space, KEY_PRESSED),
+                (space, KEY_RELEASED),
+                (space, KEY_PRESSED),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_modifier_press_sends_the_held_back_space_first() {
+        let (mut state, phases) = tap_state(None);
+        let kbd = Path::new("/dev/input/event3");
+        process_key_at(&mut state, KeyCode::KEY_SPACE, KEY_PRESSED, at(0), kbd);
+        let shift = process_key_at(&mut state, KeyCode::KEY_LEFTSHIFT, KEY_PRESSED, at(30), kbd);
+        assert!(!shift.block);
+        let (_, events) = shift.replay.expect("Space goes first");
+        assert_eq!(kinds(&events), vec![(KeyCode::KEY_SPACE.0, KEY_PRESSED)]);
+        // Space's own key-up then passes.
+        let up = process_key_at(&mut state, KeyCode::KEY_SPACE, KEY_RELEASED, at(60), kbd);
+        assert!(!up.block);
+        assert!(up.replay.is_none());
+        assert_eq!(
+            *phases.lock().unwrap(),
+            vec![TapPhase::Pressed, TapPhase::Tapped]
+        );
+    }
+
+    #[test]
+    fn a_held_space_never_reaches_the_clone() {
+        let (mut state, phases) = tap_state(None);
+        let kbd = Path::new("/dev/input/event3");
+        assert!(process_key_at(&mut state, KeyCode::KEY_SPACE, KEY_PRESSED, at(0), kbd).block);
+        assert!(process_key_at(&mut state, KeyCode::KEY_SPACE, KEY_AUTOREPEAT, at(250), kbd).block);
+        let up = process_key_at(&mut state, KeyCode::KEY_SPACE, KEY_RELEASED, at(900), kbd);
+        assert!(up.block);
+        assert!(up.replay.is_none());
+        assert_eq!(
+            *phases.lock().unwrap(),
+            vec![TapPhase::Pressed, TapPhase::Held, TapPhase::Released]
+        );
     }
 
     fn state_and_receiver() -> (LinuxState, Receiver<KeyEvent>) {

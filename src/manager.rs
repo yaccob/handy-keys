@@ -4,10 +4,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::listener::{BlockingHotkeys, KeyboardListener};
-use crate::types::{Hotkey, HotkeyEvent, HotkeyId, HotkeyState, KeyEvent};
+use crate::tap_through::{KeyRepeat, TapConfig, TapEvent, TapPhase, TapThroughHotkeys};
+use crate::types::{Hotkey, HotkeyEvent, HotkeyId, HotkeyState, Key, KeyEvent};
 
 /// Internal state shared between the manager and the processing thread
 struct ManagerState {
@@ -15,6 +17,9 @@ struct ManagerState {
     next_id: u32,
     /// Track which hotkeys are currently pressed
     pressed_hotkeys: HashSet<HotkeyId>,
+    /// Tap-through hotkeys: reported by the listener's tap-through state
+    /// ([`ManagerState::process_tap`]), not matched against key events.
+    tap_through: HashSet<HotkeyId>,
 }
 
 impl ManagerState {
@@ -23,7 +28,38 @@ impl ManagerState {
             hotkeys: HashMap::new(),
             next_id: 0,
             pressed_hotkeys: HashSet::new(),
+            tap_through: HashSet::new(),
         }
+    }
+
+    /// Map a tap-through report onto the hotkeys registered for it.
+    fn process_tap(&mut self, event: TapEvent) -> Vec<HotkeyEvent> {
+        let ids: Vec<HotkeyId> = self
+            .hotkeys
+            .iter()
+            .filter(|(id, hotkey)| **hotkey == event.hotkey && self.tap_through.contains(id))
+            .map(|(&id, _)| id)
+            .collect();
+        let state = match event.phase {
+            TapPhase::Pressed => HotkeyState::Pressed,
+            TapPhase::Held => HotkeyState::Held,
+            TapPhase::Released => HotkeyState::Released,
+            TapPhase::Tapped => HotkeyState::Tapped,
+        };
+        ids.into_iter()
+            .map(|id| {
+                match event.phase {
+                    TapPhase::Pressed => {
+                        self.pressed_hotkeys.insert(id);
+                    }
+                    TapPhase::Released | TapPhase::Tapped => {
+                        self.pressed_hotkeys.remove(&id);
+                    }
+                    TapPhase::Held => {}
+                }
+                HotkeyEvent { id, state }
+            })
+            .collect()
     }
 
     /// Process a key event and return any matching hotkey events
@@ -39,6 +75,7 @@ impl ManagerState {
                     hotkey.modifiers.matches(event.modifiers)
                         && hotkey.key == event.key
                         && !self.pressed_hotkeys.contains(&id)
+                        && !self.tap_through.contains(&id)
                 })
                 .map(|(&id, _)| id)
                 .collect();
@@ -62,6 +99,7 @@ impl ManagerState {
                 .iter()
                 .filter(|(&id, hotkey)| {
                     self.pressed_hotkeys.contains(&id)
+                        && !self.tap_through.contains(&id)
                         && ((event.key.is_some() && hotkey.key == event.key)
                             || (event.key.is_none() && !hotkey.modifiers.matches(event.modifiers)))
                 })
@@ -96,6 +134,12 @@ pub struct HotkeyManager {
     running: Arc<std::sync::atomic::AtomicBool>,
     /// Shared set of hotkeys to block
     blocking_hotkeys: Option<BlockingHotkeys>,
+    /// Tap-through hotkeys and their hold times, shared with the listener
+    /// (blocking managers only).
+    tap_hotkeys: Option<TapThroughHotkeys>,
+    /// Linux: the desktop's key repeat delay and interval, shared with the
+    /// listener (see [`HotkeyManager::set_key_repeat`]).
+    key_repeat: Option<KeyRepeat>,
 }
 
 impl HotkeyManager {
@@ -122,6 +166,8 @@ impl HotkeyManager {
             _thread_handle: Some(handle),
             running,
             blocking_hotkeys: None,
+            tap_hotkeys: None,
+            key_repeat: None,
         })
     }
 
@@ -134,11 +180,34 @@ impl HotkeyManager {
     /// and this fails with an actionable error without it.
     pub fn new_with_blocking() -> Result<Self> {
         let blocking_hotkeys: BlockingHotkeys = Arc::new(Mutex::new(HashSet::new()));
-        let listener = KeyboardListener::new_with_blocking(blocking_hotkeys.clone())?;
+        let tap_hotkeys: TapThroughHotkeys = Arc::new(Mutex::new(HashMap::new()));
+        let key_repeat = Arc::new(Mutex::new(None));
 
         let (tx, rx) = mpsc::channel();
         let state = Arc::new(Mutex::new(ManagerState::new()));
         let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+        // Tap-through reports come straight from the listener's threads, in
+        // order, and go out as hotkey events at once.
+        let report = {
+            let state = Arc::clone(&state);
+            let tx = tx.clone();
+            Arc::new(move |event: TapEvent| {
+                if let Ok(mut state) = state.lock() {
+                    for hotkey_event in state.process_tap(event) {
+                        let _ = tx.send(hotkey_event);
+                    }
+                }
+            })
+        };
+        let listener = KeyboardListener::new_with_tap_through(
+            blocking_hotkeys.clone(),
+            TapConfig {
+                hotkeys: tap_hotkeys.clone(),
+                report,
+                repeat: Arc::clone(&key_repeat),
+            },
+        )?;
 
         let thread_state = Arc::clone(&state);
         let thread_running = Arc::clone(&running);
@@ -153,6 +222,8 @@ impl HotkeyManager {
             _thread_handle: Some(handle),
             running,
             blocking_hotkeys: Some(blocking_hotkeys),
+            tap_hotkeys: Some(tap_hotkeys),
+            key_repeat: Some(key_repeat),
         })
     }
 
@@ -220,6 +291,75 @@ impl HotkeyManager {
         Ok(id)
     }
 
+    /// Register a tap-through hotkey and return its unique ID.
+    ///
+    /// Unlike [`HotkeyManager::register`], its key is not taken from the
+    /// focused application at once. The key-down is held back: released
+    /// before `hold_time` (or interrupted by another key, a modifier change
+    /// or a mouse button), the press and its autorepeats go to the
+    /// application as if this manager weren't there, and the hotkey reports
+    /// [`HotkeyState::Tapped`]; held for `hold_time`, the press is the
+    /// hotkey's ([`HotkeyState::Held`], then [`HotkeyState::Released`]).
+    /// [`HotkeyState::Pressed`] comes at the key-down either way.
+    ///
+    /// Needs a blocking manager ([`HotkeyManager::new_with_blocking`]) and a
+    /// hotkey with a keyboard key (not modifiers alone, not a mouse button).
+    pub fn register_tap_through(&self, hotkey: Hotkey, hold_time: Duration) -> Result<HotkeyId> {
+        let Some(tap_hotkeys) = &self.tap_hotkeys else {
+            return Err(Error::TapThroughUnavailable(
+                "the manager does not block (use new_with_blocking)".to_string(),
+            ));
+        };
+        match hotkey.key {
+            None => {
+                return Err(Error::TapThroughUnavailable(format!(
+                    "{hotkey} has no key (modifiers alone)"
+                )))
+            }
+            Some(
+                Key::MouseLeft | Key::MouseRight | Key::MouseMiddle | Key::MouseX1 | Key::MouseX2,
+            ) => {
+                return Err(Error::TapThroughUnavailable(format!(
+                    "{hotkey} is a mouse button"
+                )))
+            }
+            Some(_) => {}
+        }
+
+        let mut state = self.state.lock().map_err(|_| Error::MutexPoisoned)?;
+        for (id, existing) in &state.hotkeys {
+            if existing == &hotkey {
+                return Err(Error::HotkeyAlreadyRegistered(format!(
+                    "{} (id: {:?})",
+                    hotkey, id
+                )));
+            }
+        }
+        let id = HotkeyId(state.next_id);
+        state.next_id += 1;
+        state.hotkeys.insert(id, hotkey);
+        state.tap_through.insert(id);
+        tap_hotkeys
+            .lock()
+            .map_err(|_| Error::MutexPoisoned)?
+            .insert(hotkey, hold_time);
+        Ok(id)
+    }
+
+    /// Linux: the key repeat delay and interval the desktop applies (the X
+    /// server's or the Wayland compositor's), so that a tapped tap-through
+    /// key delivers as many characters as it would have without this
+    /// manager. Without it, the kernel's own repeats are counted, which may
+    /// differ from the desktop's. Has no effect on macOS and Windows, which
+    /// report the system's real repeats.
+    pub fn set_key_repeat(&self, delay: Duration, interval: Duration) {
+        if let Some(repeat) = &self.key_repeat {
+            if let Ok(mut repeat) = repeat.lock() {
+                *repeat = Some((delay, interval));
+            }
+        }
+    }
+
     /// Unregister a hotkey by its ID
     ///
     /// Returns an error if the hotkey ID is not found.
@@ -229,6 +369,15 @@ impl HotkeyManager {
         let hotkey = state.hotkeys.remove(&id);
         if hotkey.is_none() {
             return Err(Error::HotkeyNotFound(id));
+        }
+        if state.tap_through.remove(&id) {
+            state.pressed_hotkeys.remove(&id);
+            if let (Some(tap_hotkeys), Some(hotkey)) = (&self.tap_hotkeys, hotkey) {
+                if let Ok(mut tap) = tap_hotkeys.lock() {
+                    tap.remove(&hotkey);
+                }
+            }
+            return Ok(());
         }
 
         // Remove from blocking set
@@ -317,6 +466,74 @@ mod tests {
             key: None,
             is_key_down,
             changed_modifier: Some(changed),
+        }
+    }
+
+    mod tap_through_reports {
+        use super::*;
+
+        fn space_state() -> (ManagerState, HotkeyId, Hotkey) {
+            let mut state = ManagerState::new();
+            let hotkey = Hotkey::new(Modifiers::empty(), Key::Space).unwrap();
+            let id = HotkeyId(0);
+            state.hotkeys.insert(id, hotkey);
+            state.tap_through.insert(id);
+            (state, id, hotkey)
+        }
+
+        fn report(state: &mut ManagerState, hotkey: Hotkey, phase: TapPhase) -> Vec<HotkeyEvent> {
+            state.process_tap(TapEvent { hotkey, phase })
+        }
+
+        #[test]
+        fn key_events_never_fire_a_tap_through_hotkey() {
+            let (mut state, _, _) = space_state();
+            let down = make_key_event(Modifiers::empty(), Some(Key::Space), true);
+            let up = make_key_event(Modifiers::empty(), Some(Key::Space), false);
+            assert!(state.process_event(&down).is_empty());
+            assert!(state.process_event(&up).is_empty());
+        }
+
+        #[test]
+        fn a_held_press_reports_pressed_held_released() {
+            let (mut state, id, hotkey) = space_state();
+            let states: Vec<HotkeyState> = [TapPhase::Pressed, TapPhase::Held, TapPhase::Released]
+                .into_iter()
+                .flat_map(|phase| report(&mut state, hotkey, phase))
+                .inspect(|event| assert_eq!(event.id, id))
+                .map(|event| event.state)
+                .collect();
+            assert_eq!(
+                states,
+                vec![
+                    HotkeyState::Pressed,
+                    HotkeyState::Held,
+                    HotkeyState::Released
+                ]
+            );
+            assert!(!state.pressed_hotkeys.contains(&id));
+        }
+
+        #[test]
+        fn a_tapped_press_reports_pressed_then_tapped() {
+            let (mut state, id, hotkey) = space_state();
+            let pressed = report(&mut state, hotkey, TapPhase::Pressed);
+            assert_eq!(pressed.len(), 1);
+            assert_eq!(pressed[0].state, HotkeyState::Pressed);
+            assert!(state.pressed_hotkeys.contains(&id));
+            let tapped = report(&mut state, hotkey, TapPhase::Tapped);
+            assert_eq!(tapped.len(), 1);
+            assert_eq!(tapped[0].state, HotkeyState::Tapped);
+            assert!(!state.pressed_hotkeys.contains(&id));
+        }
+
+        #[test]
+        fn reports_for_a_hotkey_registered_plainly_or_not_at_all_are_dropped() {
+            let mut state = ManagerState::new();
+            let hotkey = Hotkey::new(Modifiers::empty(), Key::Space).unwrap();
+            assert!(report(&mut state, hotkey, TapPhase::Pressed).is_empty());
+            state.hotkeys.insert(HotkeyId(0), hotkey);
+            assert!(report(&mut state, hotkey, TapPhase::Pressed).is_empty());
         }
     }
 

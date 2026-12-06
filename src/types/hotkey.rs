@@ -249,12 +249,25 @@ impl FromStr for Hotkey {
 }
 
 /// The state of a hotkey (pressed or released)
+///
+/// A tap-through hotkey ([`crate::HotkeyManager::register_tap_through`])
+/// reports `Pressed` when its key goes down (held back from the
+/// application), then either `Tapped` (the press ended before its hold time
+/// and went to the application) or `Held` (the hold time passed) and later
+/// `Released`. A plain hotkey reports only `Pressed` and `Released`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HotkeyState {
     /// The hotkey was just pressed
     Pressed,
     /// The hotkey was just released
     Released,
+    /// A tap-through hotkey's hold time passed with its key down: the press
+    /// is the hotkey's, and its `Released` follows.
+    Held,
+    /// A tap-through hotkey's press ended, or was interrupted by another
+    /// input, before its hold time: the application got the key instead.
+    /// Nothing follows for this press.
+    Tapped,
 }
 
 /// Event emitted when a hotkey is pressed or released

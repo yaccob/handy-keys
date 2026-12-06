@@ -47,6 +47,9 @@ pub enum Error {
 
     #[error("Internal error: Mutex poisoned")]
     MutexPoisoned,
+
+    #[error("Tap-through hotkey not possible: {0}")]
+    TapThroughUnavailable(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

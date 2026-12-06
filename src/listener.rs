@@ -20,6 +20,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
+use crate::tap_through::TapConfig;
 use crate::types::KeyEvent;
 
 pub use crate::platform::state::BlockingHotkeys;
@@ -46,7 +47,7 @@ impl KeyboardListener {
     ///
     /// On macOS, this will check for accessibility permissions and fail if not granted.
     pub fn new() -> Result<Self> {
-        Self::new_internal(None)
+        Self::new_internal(None, None)
     }
 
     /// Create a new KeyboardListener with blocking support
@@ -61,14 +62,26 @@ impl KeyboardListener {
     /// Mouse-button hotkeys are detected but not blocked — pointer devices
     /// are never grabbed (same behavior as Windows).
     pub fn new_with_blocking(blocking_hotkeys: BlockingHotkeys) -> Result<Self> {
-        Self::new_internal(Some(blocking_hotkeys))
+        Self::new_internal(Some(blocking_hotkeys), None)
     }
 
-    fn new_internal(blocking_hotkeys: Option<BlockingHotkeys>) -> Result<Self> {
+    /// A blocking listener that also applies tap-through hotkeys (see
+    /// [`crate::HotkeyManager::register_tap_through`]).
+    pub(crate) fn new_with_tap_through(
+        blocking_hotkeys: BlockingHotkeys,
+        tap: TapConfig,
+    ) -> Result<Self> {
+        Self::new_internal(Some(blocking_hotkeys), Some(tap))
+    }
+
+    fn new_internal(
+        blocking_hotkeys: Option<BlockingHotkeys>,
+        tap: Option<TapConfig>,
+    ) -> Result<Self> {
         #[cfg(target_os = "macos")]
         {
             use crate::platform::macos::listener;
-            let state = listener::spawn(blocking_hotkeys)?;
+            let state = listener::spawn(blocking_hotkeys, tap)?;
             let run_loop = state.run_loop;
             Ok(KeyboardListener {
                 event_receiver: state.event_receiver,
@@ -82,7 +95,7 @@ impl KeyboardListener {
         #[cfg(target_os = "windows")]
         {
             use crate::platform::windows::listener;
-            let state = listener::spawn(blocking_hotkeys)?;
+            let state = listener::spawn(blocking_hotkeys, tap)?;
             Ok(KeyboardListener {
                 event_receiver: state.event_receiver,
                 _thread_handle: state.thread_handle,
@@ -95,7 +108,7 @@ impl KeyboardListener {
         #[cfg(target_os = "linux")]
         {
             use crate::platform::linux::listener;
-            let state = listener::spawn(blocking_hotkeys)?;
+            let state = listener::spawn(blocking_hotkeys, tap)?;
             Ok(KeyboardListener {
                 event_receiver: state.event_receiver,
                 _thread_handle: state.thread_handle,

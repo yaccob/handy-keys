@@ -138,6 +138,7 @@ mod error;
 mod listener;
 mod manager;
 mod platform;
+mod tap_through;
 mod types;
 
 pub use error::{Error, Result};
