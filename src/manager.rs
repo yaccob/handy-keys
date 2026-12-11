@@ -1,5 +1,6 @@
 //! Platform-agnostic hotkey manager built on top of KeyboardListener
 
+use crate::sluice::{Release, SluiceConfig, SluiceControl, SluiceState};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -142,6 +143,8 @@ pub struct HotkeyManager {
     key_repeat: Option<KeyRepeat>,
     /// Shared with the listener: tap-through paused.
     tap_paused: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The listener's sluice (macOS, blocking managers only).
+    sluice: Option<Arc<dyn SluiceControl>>,
 }
 
 impl HotkeyManager {
@@ -171,6 +174,7 @@ impl HotkeyManager {
             tap_hotkeys: None,
             key_repeat: None,
             tap_paused: None,
+            sluice: None,
         })
     }
 
@@ -214,6 +218,7 @@ impl HotkeyManager {
             },
         )?;
 
+        let sluice = listener.sluice();
         let thread_state = Arc::clone(&state);
         let thread_running = Arc::clone(&running);
 
@@ -230,6 +235,7 @@ impl HotkeyManager {
             tap_hotkeys: Some(tap_hotkeys),
             key_repeat: Some(key_repeat),
             tap_paused: Some(tap_paused),
+            sluice,
         })
     }
 
@@ -376,6 +382,47 @@ impl HotkeyManager {
         if let Some(flag) = &self.tap_paused {
             flag.store(paused, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+
+    /// The sluice (an experiment, macOS only, blocking managers): from
+    /// closing on, every key press no hotkey claims is held back, and
+    /// [`HotkeyManager::open_sluice`] lets it out later in the order typed.
+    fn sluice(&self) -> Result<&Arc<dyn SluiceControl>> {
+        self.sluice.as_ref().ok_or_else(|| {
+            Error::Platform("the sluice needs a blocking manager on macOS".to_string())
+        })
+    }
+
+    /// Close the sluice now.
+    pub fn close_sluice(&self) -> Result<()> {
+        self.sluice()?.close();
+        Ok(())
+    }
+
+    /// Open the sluice: replay what it holds to the application in front,
+    /// or drop it.
+    pub fn open_sluice(&self, release: Release) -> Result<()> {
+        self.sluice()?.open(release);
+        Ok(())
+    }
+
+    /// The sluice's state and how many events it holds.
+    pub fn sluice_state(&self) -> Result<SluiceState> {
+        Ok(self.sluice()?.state())
+    }
+
+    /// How the sluice behaves (hold time, limits, commands, clicks).
+    pub fn set_sluice_config(&self, config: SluiceConfig) -> Result<()> {
+        self.sluice()?.set_config(config);
+        Ok(())
+    }
+
+    /// Make a registered hotkey's key-down close the sluice right in the tap,
+    /// before any key after it is judged.
+    pub fn set_sluice_trigger(&self, id: HotkeyId, on: bool) -> Result<()> {
+        let hotkey = self.get_hotkey(id).ok_or(Error::HotkeyNotFound(id))?;
+        self.sluice()?.set_trigger(hotkey, on);
+        Ok(())
     }
 
     /// Unregister a hotkey by its ID

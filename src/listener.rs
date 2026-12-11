@@ -20,6 +20,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
+use crate::sluice::SluiceControl;
 use crate::tap_through::TapConfig;
 use crate::types::KeyEvent;
 
@@ -38,6 +39,8 @@ pub struct KeyboardListener {
     /// macOS parks its listener thread in a CFRunLoop with no periodic
     /// wakeups (see run_event_tap), so Drop must stop that loop explicitly.
     stop_wakeup: Option<Box<dyn Fn() + Send>>,
+    /// The sluice (macOS, with tap-through hotkeys).
+    sluice: Option<Arc<dyn SluiceControl>>,
 }
 
 impl KeyboardListener {
@@ -89,6 +92,7 @@ impl KeyboardListener {
                 running: state.running,
                 blocking_hotkeys: state.blocking_hotkeys,
                 stop_wakeup: Some(Box::new(move || run_loop.stop())),
+                sluice: state.sluice,
             })
         }
 
@@ -102,6 +106,7 @@ impl KeyboardListener {
                 running: state.running,
                 blocking_hotkeys: state.blocking_hotkeys,
                 stop_wakeup: None,
+                sluice: None,
             })
         }
 
@@ -115,8 +120,14 @@ impl KeyboardListener {
                 running: state.running,
                 blocking_hotkeys: state.blocking_hotkeys,
                 stop_wakeup: None,
+                sluice: None,
             })
         }
+    }
+
+    /// The sluice's handle, when this listener has one.
+    pub(crate) fn sluice(&self) -> Option<Arc<dyn SluiceControl>> {
+        self.sluice.clone()
     }
 
     /// Get a reference to the blocking hotkeys set (if blocking is enabled)

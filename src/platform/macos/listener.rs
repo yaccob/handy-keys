@@ -7,6 +7,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -19,11 +20,14 @@ use objc2_core_graphics::{
 
 use crate::error::{Error, Result};
 use crate::platform::state::{BlockingHotkeys, ListenerState};
+use crate::sluice::{
+    Numbered, Release, Replay, SluiceConfig, SluiceControl, SluiceShared, SluiceState, Verdict,
+};
 use crate::tap_through::{
     self, Current, Flushed, PressPart, TapConfig, TapPhase, TapReporter, TapShared,
     TapThroughHotkeys,
 };
-use crate::types::{Key, KeyEvent, Modifiers};
+use crate::types::{Hotkey, Key, KeyEvent, Modifiers};
 
 use super::keycode::{flags_have_alpha_shift, flags_have_fn, keycode_to_key, keycode_to_modifier};
 use super::permissions::check_accessibility;
@@ -71,6 +75,8 @@ pub(crate) struct MacOSListenerState {
     pub running: Arc<AtomicBool>,
     pub blocking_hotkeys: Option<BlockingHotkeys>,
     pub run_loop: TapRunLoop,
+    /// The sluice, when the listener applies tap-through hotkeys.
+    pub sluice: Option<Arc<dyn SluiceControl>>,
 }
 
 /// Spawn a macOS keyboard listener using CGEventTap
@@ -109,8 +115,20 @@ pub(crate) fn spawn(
         }
     });
 
+    // The sluice comes with the tap-through state: both need a blocking tap.
+    let sluice: Option<MacSluice> = tap_through.as_ref().map(|_| {
+        let shared: MacSluice = Arc::new(SluiceShared::new());
+        let watched = Arc::clone(&shared);
+        let watching = Arc::clone(&running);
+        thread::spawn(move || run_sluice_watcher(watched, watching));
+        shared
+    });
+    let control: Option<Arc<dyn SluiceControl>> = sluice
+        .as_ref()
+        .map(|s| Arc::new(MacSluiceControl(Arc::clone(s))) as Arc<dyn SluiceControl>);
+
     let handle = thread::spawn(move || {
-        run_event_tap(thread_state, thread_running, init_tx, tap_through);
+        run_event_tap(thread_state, thread_running, init_tx, tap_through, sluice);
     });
 
     // Wait for the event tap to be created
@@ -132,6 +150,7 @@ pub(crate) fn spawn(
         running,
         blocking_hotkeys,
         run_loop,
+        sluice: control,
     })
 }
 
@@ -252,6 +271,8 @@ struct CallbackCtx {
     presses: RefCell<PressBlocking>,
     /// Tap-through hotkeys, when the listener applies them.
     tap_through: Option<MacTap>,
+    /// The sluice, when the listener has one.
+    sluice: Option<MacSluice>,
     /// Sends an event on to the applications; `CGEventTapPostEvent`, or a
     /// recorder in tests.
     post: fn(CGEventTapProxy, &CGEvent),
@@ -263,6 +284,117 @@ struct CallbackCtx {
 /// Marker in `EventSourceUserData` of the events this listener sends on for
 /// a tapped tap-through key ("HKTT"), so that it never judges them again.
 const REPLAY_MARKER: i64 = 0x484B_5454;
+
+/// Tag in the upper half of `EventSourceUserData` of the events the sluice
+/// lets out from outside the tap callback ("HKSL"); the lower half is the
+/// event's number ([`Numbered`]).
+const SLUICE_TAG: i64 = 0x484B_534C;
+
+/// A listener's sluice on macOS.
+type MacSluice = Arc<SluiceShared<Option<HeldEvent>>>;
+
+/// The manager's handle on the sluice.
+struct MacSluiceControl(MacSluice);
+
+impl SluiceControl for MacSluiceControl {
+    fn close(&self) {
+        if let Ok(mut s) = self.0.state.lock() {
+            s.close(Instant::now());
+        }
+        self.0.wake.notify_all();
+    }
+
+    fn open(&self, release: Release) {
+        // Posted under the lock: a key the tap judges meanwhile waits for
+        // the lock and then finds the sluice draining.
+        if let Ok(mut s) = self.0.state.lock() {
+            post_numbered(s.open(release, Instant::now()));
+        }
+        self.0.wake.notify_all();
+    }
+
+    fn state(&self) -> SluiceState {
+        self.0
+            .state
+            .lock()
+            .map_or(SluiceState::Open, |s| s.state())
+    }
+
+    fn set_config(&self, config: SluiceConfig) {
+        if let Ok(mut s) = self.0.state.lock() {
+            s.set_config(config);
+        }
+        self.0.wake.notify_all();
+    }
+
+    fn set_trigger(&self, hotkey: Hotkey, on: bool) {
+        if let Ok(mut t) = self.0.triggers.lock() {
+            if on {
+                t.insert(hotkey);
+            } else {
+                t.remove(&hotkey);
+            }
+        }
+    }
+}
+
+/// Post events the sluice lets out from outside the tap callback, at the
+/// HID level, so they pass this tap again (marked, never judged) and come
+/// behind whatever the tap is judging now.
+fn post_numbered(events: Vec<Numbered<Option<HeldEvent>>>) {
+    let post = |event: &CGEvent, seq: u32| {
+        CGEvent::set_integer_value_field(
+            Some(event),
+            CGEventField::EventSourceUserData,
+            (SLUICE_TAG << 32) | i64::from(seq),
+        );
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event));
+    };
+    for n in events {
+        match n.replay {
+            Replay::Down(Some(e)) | Replay::Up(Some(e)) => post(&e.0, n.seq),
+            Replay::RepeatAsPress(Some(e)) => {
+                if let Some(up) = key_up_of(&e.0) {
+                    post(&up, 0);
+                }
+                CGEvent::set_integer_value_field(Some(&e.0), CGEventField::KeyboardEventAutorepeat, 0);
+                post(&e.0, n.seq);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A key-up made from a key-down.
+fn key_up_of(down: &CGEvent) -> Option<CFRetained<CGEvent>> {
+    let up = CGEvent::new_copy(Some(down))?;
+    CGEvent::set_type(Some(&up), CGEventType::KeyUp);
+    CGEvent::set_integer_value_field(Some(&up), CGEventField::KeyboardEventAutorepeat, 0);
+    Some(up)
+}
+
+/// The sluice's watcher: opens it after its hold time and stops waiting
+/// for a lost replay.
+fn run_sluice_watcher(shared: MacSluice, running: Arc<AtomicBool>) {
+    let Ok(mut s) = shared.state.lock() else {
+        return;
+    };
+    while running.load(Ordering::SeqCst) {
+        let now = Instant::now();
+        let wait = match s.next_deadline() {
+            Some(due) if due <= now => {
+                post_numbered(s.tick(now));
+                continue;
+            }
+            Some(due) => (due - now).min(Duration::from_secs(1)),
+            None => Duration::from_secs(1),
+        };
+        s = match shared.wake.wait_timeout(s, wait) {
+            Ok((guard, _)) => guard,
+            Err(poisoned) => poisoned.into_inner().0,
+        };
+    }
+}
 
 /// A held-back key event: a copy, kept until it goes to the applications or
 /// is dropped.
@@ -457,6 +589,74 @@ impl CallbackCtx {
         }
     }
 
+    /// A key event no hotkey claimed, judged by the sluice. Returns
+    /// whether to swallow the original and whether it must follow what the
+    /// sluice just let out.
+    fn sluice_key(
+        &self,
+        proxy: CGEventTapProxy,
+        event: &CGEvent,
+        keycode: u16,
+        part: PressPart,
+        modifiers: Modifiers,
+        key: Option<Key>,
+    ) -> (bool, bool) {
+        let Some(sl) = &self.sluice else {
+            return (false, false);
+        };
+        let Ok(mut s) = sl.state.lock() else {
+            return (false, false);
+        };
+        let out = s.on_key(
+            u32::from(keycode),
+            part,
+            modifiers.intersects(Modifiers::CMD | Modifiers::CTRL),
+            key == Some(Key::Escape),
+            Instant::now(),
+            || HeldEvent::copy(event),
+        );
+        drop(s);
+        sl.wake.notify_all();
+        let after = out.verdict == Verdict::PassAfter;
+        self.post_replays(proxy, out.release);
+        (out.verdict == Verdict::Hold, after)
+    }
+
+    /// A blocking hotkey's key-down: closes the sluice if it is a trigger.
+    fn close_sluice_on_trigger(&self, modifiers: Modifiers, key: Option<Key>) {
+        let Some(sl) = &self.sluice else {
+            return;
+        };
+        if sl.is_trigger(modifiers, key) {
+            if let Ok(mut s) = sl.state.lock() {
+                s.close(Instant::now());
+            }
+            sl.wake.notify_all();
+        }
+    }
+
+    /// Send what the sluice let out on through the tap, marked as ours;
+    /// an autorepeat as a press of its own.
+    fn post_replays(&self, proxy: CGEventTapProxy, replays: Vec<Replay<Option<HeldEvent>>>) {
+        for r in replays {
+            match r {
+                Replay::Down(Some(e)) | Replay::Up(Some(e)) => self.post_marked(proxy, &e.0),
+                Replay::RepeatAsPress(Some(e)) => {
+                    if let Some(up) = key_up_of(&e.0) {
+                        self.post_marked(proxy, &up);
+                    }
+                    CGEvent::set_integer_value_field(
+                        Some(&e.0),
+                        CGEventField::KeyboardEventAutorepeat,
+                        0,
+                    );
+                    self.post_marked(proxy, &e.0);
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn post_marked(&self, proxy: CGEventTapProxy, event: &CGEvent) {
         CGEvent::set_integer_value_field(
             Some(event),
@@ -510,6 +710,11 @@ unsafe extern "C-unwind" fn event_tap_callback(
                 ctx.post_flushed(proxy, flushed);
             }
         }
+        // The sluice lets everything out rather than lose it.
+        if let Some(sl) = &ctx.sluice {
+            let out = sl.state.lock().map(|mut s| s.forget()).unwrap_or_default();
+            ctx.post_replays(proxy, out);
+        }
         // Reconcile modifiers: we may have missed events while disabled.
         if let Ok(mut state) = ctx.state.lock() {
             reconcile_modifiers(
@@ -522,6 +727,22 @@ unsafe extern "C-unwind" fn event_tap_callback(
 
     let cg_event = event.as_ref();
     let flags = CGEvent::flags(Some(cg_event));
+
+    // What the sluice let out from outside the callback: never judged
+    // again; the last of a replay ends its draining.
+    let user_data =
+        CGEvent::integer_value_field(Some(cg_event), CGEventField::EventSourceUserData);
+    if user_data >> 32 == SLUICE_TAG {
+        if let Some(sl) = &ctx.sluice {
+            let rest = sl
+                .state
+                .lock()
+                .map(|mut s| s.on_replayed(user_data as u32))
+                .unwrap_or_default();
+            ctx.post_replays(proxy, rest);
+        }
+        return event.as_ptr();
+    }
 
     // What this listener sent on for a tapped tap-through key: never judged
     // again.
@@ -539,11 +760,23 @@ unsafe extern "C-unwind" fn event_tap_callback(
     ) {
         ctx.tap_other(proxy, cg_event);
     }
+    // ... and, by its policy, what the sluice holds.
+    let mut click_flushed = false;
+    if matches!(
+        event_type,
+        CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown
+    ) {
+        if let Some(sl) = &ctx.sluice {
+            let out = sl.state.lock().map(|mut s| s.on_click()).unwrap_or_default();
+            click_flushed = !out.is_empty();
+            ctx.post_replays(proxy, out);
+        }
+    }
 
     let mut should_block = false;
     // Held-back events were just sent on: the event at hand must follow
     // them, so if it passes it goes as a copy behind them.
-    let mut follows_flush = false;
+    let mut follows_flush = click_flushed;
 
     if let Ok(mut state) = ctx.state.lock() {
         // Reconcile tracked modifiers against OS flags for non-FlagsChanged events.
@@ -612,6 +845,18 @@ unsafe extern "C-unwind" fn event_tap_callback(
                         state.should_block(modifiers, key),
                     ),
                 };
+                if current == Current::Undecided {
+                    if should_block {
+                        if phase == PressPhase::Down {
+                            ctx.close_sluice_on_trigger(modifiers, key);
+                        }
+                    } else {
+                        let (hold, after) =
+                            ctx.sluice_key(proxy, cg_event, keycode, part, modifiers, key);
+                        should_block = hold;
+                        follows_flush |= after;
+                    }
+                }
 
                 let _ = state.event_sender.send(KeyEvent {
                     modifiers,
@@ -646,6 +891,12 @@ unsafe extern "C-unwind" fn event_tap_callback(
                         state.should_block(modifiers, key),
                     ),
                 };
+                if current == Current::Undecided && !should_block {
+                    let (hold, after) =
+                        ctx.sluice_key(proxy, cg_event, keycode, PressPart::Up, modifiers, key);
+                    should_block = hold;
+                    follows_flush |= after;
+                }
 
                 let _ = state.event_sender.send(KeyEvent {
                     modifiers,
@@ -843,6 +1094,7 @@ fn run_event_tap(
     running: Arc<AtomicBool>,
     init_tx: Sender<std::result::Result<TapRunLoop, String>>,
     tap_through: Option<MacTap>,
+    sluice: Option<MacSluice>,
 ) {
     // Event types we want to monitor
     let event_mask: CGEventMask = (1 << CGEventType::KeyDown.0)
@@ -862,6 +1114,7 @@ fn run_event_tap(
         tap: Cell::new(None),
         presses: RefCell::new(PressBlocking::default()),
         tap_through,
+        sluice,
         post: post_through_tap,
         clock: event_time,
     }));
@@ -1070,6 +1323,7 @@ mod tests {
             tap: Cell::new(Some(NonNull::from(&**tap))),
             presses: RefCell::new(PressBlocking::default()),
             tap_through: None,
+            sluice: None,
             post: post_through_tap,
             clock: event_time,
         }
@@ -1193,6 +1447,7 @@ mod tests {
             tap: Cell::new(None),
             presses: RefCell::new(PressBlocking::default()),
             tap_through: None,
+            sluice: None,
             post: post_through_tap,
             clock: event_time,
         };
@@ -1410,6 +1665,7 @@ mod tests {
             tap: Cell::new(None),
             presses: RefCell::new(PressBlocking::default()),
             tap_through: None,
+            sluice: None,
             post: post_through_tap,
             clock: event_time,
         };
@@ -1579,6 +1835,7 @@ mod tap_through_tests {
                     shared: Arc::new(TapShared::default()),
                     report,
                 }),
+                sluice: None,
                 post: record_post,
                 clock: raw_clock,
             };
@@ -1857,5 +2114,88 @@ mod tap_through_tests {
             read_event_time(now_ns - 5, now_ns, now_ns, &intel),
             Duration::from_nanos(now_ns - 5)
         );
+    }
+
+    const VK_C: u16 = 0x08;
+    const VK_ESCAPE: u16 = 0x35;
+    const VK_F19: u16 = 0x50;
+
+    /// A rig whose tap has a sluice; closed unless `open`.
+    fn sluiced(blocking: &[&str], open: bool) -> (Rig, MacSluice) {
+        let mut rig = Rig::new("F18", blocking);
+        let shared: MacSluice = Arc::new(SluiceShared::new());
+        if !open {
+            shared.state.lock().unwrap().close(Instant::now());
+        }
+        rig.ctx.sluice = Some(Arc::clone(&shared));
+        (rig, shared)
+    }
+
+    #[test]
+    fn a_closed_sluice_swallows_letters_and_escape_lets_them_out_first() {
+        let (rig, shared) = sluiced(&[], false);
+        assert!(rig.key(VK_A, Down, 0), "held");
+        assert!(rig.key(VK_A, Up, 10), "its key-up too");
+        assert!(posted().is_empty());
+        assert_eq!(shared.state.lock().unwrap().state(), SluiceState::Closed { held: 2 });
+        assert!(rig.key(VK_ESCAPE, Down, 20), "esc goes on as a copy behind them");
+        assert_eq!(
+            posted(),
+            vec![
+                (VK_A, true, false, true),
+                (VK_A, false, false, true),
+                (VK_ESCAPE, true, false, true)
+            ]
+        );
+        assert_eq!(shared.state.lock().unwrap().state(), SluiceState::Open);
+    }
+
+    #[test]
+    fn a_held_repeat_goes_out_as_a_press_of_its_own() {
+        let (rig, shared) = sluiced(&[], false);
+        rig.key(VK_A, Down, 0);
+        rig.key(VK_A, Repeat, 500);
+        rig.key(VK_A, Up, 600);
+        let out = shared.state.lock().unwrap().forget();
+        rig.ctx.post_replays(std::ptr::null_mut(), out);
+        assert_eq!(
+            posted(),
+            vec![
+                (VK_A, true, false, true),
+                (VK_A, false, false, true),
+                (VK_A, true, false, true),
+                (VK_A, false, false, true)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_trigger_closes_the_sluice_before_the_next_key() {
+        let (rig, shared) = sluiced(&["F19"], true);
+        shared.triggers.lock().unwrap().insert("F19".parse().unwrap());
+        assert!(!rig.key(VK_A, Down, 0), "open: a letter passes");
+        rig.key(VK_A, Up, 5);
+        assert!(rig.key(VK_F19, Down, 10), "the trigger is its hotkey's");
+        assert!(rig.key(VK_A, Down, 15), "the letter right after it is held");
+        assert_eq!(shared.state.lock().unwrap().state(), SluiceState::Closed { held: 1 });
+    }
+
+    #[test]
+    fn a_blocking_hotkey_that_is_no_trigger_leaves_the_sluice_open() {
+        let (rig, shared) = sluiced(&["F19"], true);
+        assert!(rig.key(VK_F19, Down, 10));
+        assert!(!rig.key(VK_A, Down, 15));
+        assert_eq!(shared.state.lock().unwrap().state(), SluiceState::Open);
+    }
+
+    #[test]
+    fn a_command_acts_while_the_sluice_holds() {
+        let (rig, shared) = sluiced(&[], false);
+        assert!(rig.key(VK_A, Down, 0));
+        assert!(
+            !rig.send(CGEventType::KeyDown, VK_C, false, CGEventFlags::MaskCommand, 10),
+            "cmd-c passes at once"
+        );
+        assert_eq!(shared.state.lock().unwrap().state(), SluiceState::Closed { held: 1 });
     }
 }

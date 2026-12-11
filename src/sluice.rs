@@ -26,9 +26,49 @@
 //!   and once [`SluiceConfig::max_events`] are held.
 
 use std::collections::HashSet;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::tap_through::PressPart;
+use crate::types::{Hotkey, Key, Modifiers};
+
+/// A listener's sluice, shared by its tap callback, its watcher and the
+/// manager's [`SluiceControl`].
+pub(crate) struct SluiceShared<E> {
+    pub state: Mutex<Sluice<E>>,
+    /// Wakes the watcher when the sluice's deadlines may have changed.
+    pub wake: Condvar,
+    /// Blocking hotkeys whose key-down closes the sluice in the tap callback.
+    pub triggers: Mutex<HashSet<Hotkey>>,
+}
+
+impl<E> SluiceShared<E> {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(Sluice::new(SluiceConfig::default())),
+            wake: Condvar::new(),
+            triggers: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Whether a key-down with these modifiers and this key is a trigger's.
+    pub(crate) fn is_trigger(&self, modifiers: Modifiers, key: Option<Key>) -> bool {
+        key.is_some()
+            && self.triggers.lock().is_ok_and(|t| {
+                t.iter()
+                    .any(|h| h.key == key && h.modifiers.matches(modifiers))
+            })
+    }
+}
+
+/// What the manager may do with a listener's sluice (macOS only).
+pub(crate) trait SluiceControl: Send + Sync {
+    fn close(&self);
+    fn open(&self, release: Release);
+    fn state(&self) -> SluiceState;
+    fn set_config(&self, config: SluiceConfig);
+    fn set_trigger(&self, hotkey: Hotkey, on: bool);
+}
 
 /// What a command key or a mouse click does while keys are held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
