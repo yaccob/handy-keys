@@ -138,6 +138,7 @@ mod error;
 mod listener;
 mod manager;
 mod platform;
+mod sluice;
 mod tap_through;
 mod types;
 

@@ -1,0 +1,700 @@
+//! The sluice: from a trigger on, it holds back the keys no hotkey claims,
+//! and lets them out later, in the order they were typed.
+//!
+//! An experiment (macOS only): a caller that pastes text it is still
+//! working on (a dictation) closes the sluice when it starts, so what the
+//! user types meanwhile lands behind the text instead of in front of it, and
+//! a letter typed right after a start key never slips through to the
+//! application before the caller has registered its keys.
+//!
+//! - **Closing:** [`Sluice::close`], from the caller, or from the tap
+//!   callback itself when a trigger hotkey goes down (no gap at all).
+//! - **What is held:** every key press no blocking or tap-through hotkey
+//!   claimed, with its autorepeats and its key-up. A key-up or repeat of a
+//!   press that went to the application stays with it and passes. Modifier
+//!   changes always pass; a held key-down carries its own flags.
+//! - **Commands** (a key with ⌘ or ⌃) and **mouse clicks** follow
+//!   [`Interrupt`]: act at once while the held keys keep waiting, or send
+//!   the held keys first.
+//! - **Opening:** [`Sluice::open`] with [`Release::Replay`] hands back the
+//!   held events, numbered; the backend posts them marked, and the sluice
+//!   stays draining until the last one has come back through the tap
+//!   ([`Sluice::on_replayed`]), holding whatever is typed meanwhile so it
+//!   follows them. [`Release::Drop`] discards them.
+//! - **By itself:** the release key (Escape) opens at once, itself behind
+//!   the held keys; the sluice also opens after [`SluiceConfig::max_hold`]
+//!   and once [`SluiceConfig::max_events`] are held.
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use crate::tap_through::PressPart;
+
+/// What a command key or a mouse click does while keys are held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interrupt {
+    /// It acts at once; the held keys keep waiting behind it.
+    PassAlongside,
+    /// The held keys go out first, then it; the sluice stays closed.
+    FlushFirst,
+}
+
+/// How the sluice behaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SluiceConfig {
+    /// After this long closed, the sluice opens by itself and replays.
+    pub max_hold: Duration,
+    /// Once this many events are held, the sluice opens by itself.
+    pub max_events: usize,
+    /// Keys with ⌘ or ⌃.
+    pub commands: Interrupt,
+    /// Mouse button presses.
+    pub clicks: Interrupt,
+    /// How long replayed events may take to come back through the tap
+    /// before the sluice stops waiting for them.
+    pub drain_timeout: Duration,
+}
+
+impl Default for SluiceConfig {
+    fn default() -> Self {
+        Self {
+            max_hold: Duration::from_secs(20),
+            max_events: 2000,
+            commands: Interrupt::PassAlongside,
+            clicks: Interrupt::PassAlongside,
+            drain_timeout: Duration::from_secs(1),
+        }
+    }
+}
+
+/// How [`Sluice::open`] lets the held keys out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Release {
+    /// To the application in front, in the order they were typed.
+    Replay,
+    /// Nowhere: they are discarded.
+    Drop,
+}
+
+/// The sluice's state, for the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SluiceState {
+    Open,
+    Closed { held: usize },
+    /// Replayed events are on their way; keys typed meanwhile wait.
+    Draining { held: usize },
+}
+
+/// One held event, as it goes out again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Replay<E> {
+    Down(E),
+    /// An autorepeat: sent as a press of its own (a key-up of the key, then
+    /// this as a key-down without the autorepeat mark), since macOS drops
+    /// autorepeats that arrive after the key went up.
+    RepeatAsPress(E),
+    Up(E),
+}
+
+/// What happens to the event at hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Not the sluice's: the backend decides as it always did.
+    Untouched,
+    /// Held: swallow the original.
+    Hold,
+    /// Let it through behind `release` (the backend reposts a copy).
+    PassAfter,
+}
+
+/// The result of one event in the tap callback.
+#[derive(Debug)]
+pub(crate) struct SluiceOutcome<E> {
+    /// Held events to post right now, through the tap, ahead of the event
+    /// at hand.
+    pub release: Vec<Replay<E>>,
+    pub verdict: Verdict,
+}
+
+impl<E> SluiceOutcome<E> {
+    fn untouched() -> Self {
+        Self {
+            release: Vec::new(),
+            verdict: Verdict::Untouched,
+        }
+    }
+}
+
+/// Held events handed out by [`Sluice::open`] or [`Sluice::tick`] for
+/// posting outside the tap callback. Each event is marked with its `seq`;
+/// the last one's coming back through the tap ends the draining.
+/// A `seq` of 0 never ends it (the synthetic key-up of a repeat).
+#[derive(Debug)]
+pub(crate) struct Numbered<E> {
+    pub seq: u32,
+    pub replay: Replay<E>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gate {
+    Open,
+    Closed { since: Instant },
+    Draining {
+        last_seq: u32,
+        since: Instant,
+        /// Closed again while draining: stay closed afterwards.
+        then_closed: Option<Instant>,
+    },
+}
+
+#[derive(Debug)]
+struct Held<E> {
+    part: PressPart,
+    event: E,
+}
+
+/// The sluice of one listener.
+#[derive(Debug)]
+pub(crate) struct Sluice<E> {
+    config: SluiceConfig,
+    gate: Gate,
+    queue: Vec<Held<E>>,
+    /// Keys whose key-down was held: their repeats and key-up are held too.
+    held_presses: HashSet<u32>,
+    next_seq: u32,
+}
+
+impl<E> Sluice<E> {
+    pub(crate) fn new(config: SluiceConfig) -> Self {
+        Self {
+            config,
+            gate: Gate::Open,
+            queue: Vec::new(),
+            held_presses: HashSet::new(),
+            next_seq: 1,
+        }
+    }
+
+    pub(crate) fn set_config(&mut self, config: SluiceConfig) {
+        self.config = config;
+    }
+
+    pub(crate) fn state(&self) -> SluiceState {
+        let held = self.queue.len();
+        match self.gate {
+            Gate::Open => SluiceState::Open,
+            Gate::Closed { .. } => SluiceState::Closed { held },
+            Gate::Draining { .. } => SluiceState::Draining { held },
+        }
+    }
+
+    /// Close the sluice (no-op when closed).
+    pub(crate) fn close(&mut self, now: Instant) {
+        match &mut self.gate {
+            Gate::Open => self.gate = Gate::Closed { since: now },
+            Gate::Closed { .. } => {}
+            Gate::Draining { then_closed, .. } => {
+                if then_closed.is_none() {
+                    *then_closed = Some(now);
+                }
+            }
+        }
+    }
+
+    /// Everything held, in order, as it goes out; the presses it held count
+    /// as gone out.
+    fn take_all(&mut self) -> Vec<Replay<E>> {
+        self.held_presses.clear();
+        self.queue
+            .drain(..)
+            .map(|h| match h.part {
+                PressPart::Down => Replay::Down(h.event),
+                PressPart::Repeat => Replay::RepeatAsPress(h.event),
+                PressPart::Up => Replay::Up(h.event),
+            })
+            .collect()
+    }
+
+    /// Hand out everything held, numbered, and wait for the last one to come
+    /// back through the tap. The presses stay held until then, so a key-up
+    /// typed meanwhile follows its replayed key-down.
+    fn start_draining(&mut self, now: Instant) -> Vec<Numbered<E>> {
+        let presses = std::mem::take(&mut self.held_presses);
+        let mut out = Vec::with_capacity(self.queue.len());
+        for replay in self.take_all() {
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1).max(1);
+            out.push(Numbered { seq, replay });
+        }
+        self.held_presses = presses;
+        let last_seq = out.last().map_or(0, |n| n.seq);
+        self.gate = Gate::Draining {
+            last_seq,
+            since: now,
+            then_closed: None,
+        };
+        out
+    }
+
+    /// Release in the callback, ahead of the event at hand.
+    fn release_ahead(&mut self) -> SluiceOutcome<E> {
+        let release = self.take_all();
+        let verdict = if release.is_empty() {
+            Verdict::Untouched
+        } else {
+            Verdict::PassAfter
+        };
+        SluiceOutcome { release, verdict }
+    }
+
+    /// A key event no hotkey claimed. `command`: it carries ⌘ or ⌃.
+    /// `release_key`: it is the key that opens the sluice at once (Escape).
+    /// `copy` makes the copy that is held.
+    pub(crate) fn on_key(
+        &mut self,
+        key_id: u32,
+        part: PressPart,
+        command: bool,
+        release_key: bool,
+        _now: Instant,
+        copy: impl FnOnce() -> E,
+    ) -> SluiceOutcome<E> {
+        let draining = match self.gate {
+            Gate::Open => return SluiceOutcome::untouched(),
+            Gate::Closed { .. } => false,
+            Gate::Draining { .. } => true,
+        };
+        let hold = |s: &mut Self, event: E| {
+            s.queue.push(Held { part, event });
+            SluiceOutcome {
+                release: Vec::new(),
+                verdict: Verdict::Hold,
+            }
+        };
+        if part != PressPart::Down {
+            // A repeat or key-up stays with its press.
+            if !self.held_presses.contains(&key_id) {
+                return SluiceOutcome::untouched();
+            }
+            if part == PressPart::Up {
+                self.held_presses.remove(&key_id);
+            }
+            return hold(self, copy());
+        }
+        // A fresh press decides anew. While draining, nothing may overtake
+        // the replay on its way: everything but a passing command is held.
+        self.held_presses.remove(&key_id);
+        if release_key && !draining {
+            self.gate = Gate::Open;
+            return self.release_ahead();
+        }
+        if command {
+            match self.config.commands {
+                Interrupt::PassAlongside => return SluiceOutcome::untouched(),
+                Interrupt::FlushFirst if !draining => return self.release_ahead(),
+                Interrupt::FlushFirst => {}
+            }
+        }
+        if !draining && self.queue.len() >= self.config.max_events {
+            self.gate = Gate::Open;
+            let mut out = self.release_ahead();
+            out.verdict = Verdict::PassAfter;
+            return out;
+        }
+        self.held_presses.insert(key_id);
+        hold(self, copy())
+    }
+
+    /// A mouse button went down. Returns what to post through the tap ahead
+    /// of it.
+    pub(crate) fn on_click(&mut self) -> Vec<Replay<E>> {
+        match (self.gate, self.config.clicks) {
+            (Gate::Closed { .. }, Interrupt::FlushFirst) => self.take_all(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Open the sluice from outside the tap callback. With
+    /// [`Release::Replay`], the backend posts what this returns, marked with
+    /// each `seq`, while it still holds the sluice's lock.
+    pub(crate) fn open(&mut self, release: Release, now: Instant) -> Vec<Numbered<E>> {
+        match self.gate {
+            Gate::Open => Vec::new(),
+            Gate::Draining {
+                last_seq, since, ..
+            } => {
+                if release == Release::Drop {
+                    self.queue.clear();
+                    self.held_presses.clear();
+                }
+                self.gate = Gate::Draining {
+                    last_seq,
+                    since,
+                    then_closed: None,
+                };
+                Vec::new()
+            }
+            Gate::Closed { .. } => {
+                if release == Release::Drop || self.queue.is_empty() {
+                    self.queue.clear();
+                    self.held_presses.clear();
+                    self.gate = Gate::Open;
+                    return Vec::new();
+                }
+                self.start_draining(now)
+            }
+        }
+    }
+
+    /// A replayed event marked `seq` came back through the tap. Returns what
+    /// was typed while draining, to post through the tap behind it.
+    pub(crate) fn on_replayed(&mut self, seq: u32) -> Vec<Replay<E>> {
+        let Gate::Draining {
+            last_seq,
+            then_closed,
+            ..
+        } = self.gate
+        else {
+            return Vec::new();
+        };
+        if seq == 0 || seq != last_seq {
+            return Vec::new();
+        }
+        match then_closed {
+            Some(since) => {
+                self.gate = Gate::Closed { since };
+                Vec::new()
+            }
+            None => {
+                self.gate = Gate::Open;
+                self.take_all()
+            }
+        }
+    }
+
+    /// The watcher's clock: opens after `max_hold`, gives up waiting for
+    /// replayed events after `drain_timeout`. Returns what to post (outside
+    /// the tap callback); events handed out after a lost replay carry seq 0.
+    pub(crate) fn tick(&mut self, now: Instant) -> Vec<Numbered<E>> {
+        match self.gate {
+            Gate::Closed { since } if now >= since + self.config.max_hold => {
+                if self.queue.is_empty() {
+                    self.held_presses.clear();
+                    self.gate = Gate::Open;
+                    Vec::new()
+                } else {
+                    self.start_draining(now)
+                }
+            }
+            Gate::Draining {
+                since, then_closed, ..
+            } if now >= since + self.config.drain_timeout => match then_closed {
+                Some(closed) => {
+                    self.gate = Gate::Closed { since: closed };
+                    Vec::new()
+                }
+                None => {
+                    self.gate = Gate::Open;
+                    self.take_all()
+                        .into_iter()
+                        .map(|replay| Numbered { seq: 0, replay })
+                        .collect()
+                }
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    /// When the watcher should look again, if at all.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        match self.gate {
+            Gate::Open => None,
+            Gate::Closed { since } => Some(since + self.config.max_hold),
+            Gate::Draining { since, .. } => Some(since + self.config.drain_timeout),
+        }
+    }
+
+    /// The tap was disabled: events may have been missed. Everything held
+    /// goes out now, through the tap, and the sluice opens.
+    pub(crate) fn forget(&mut self) -> Vec<Replay<E>> {
+        self.gate = Gate::Open;
+        self.take_all()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use PressPart::{Down, Repeat, Up};
+
+    fn sluice() -> Sluice<&'static str> {
+        Sluice::new(SluiceConfig::default())
+    }
+
+    fn t0() -> Instant {
+        Instant::now()
+    }
+
+    /// A key event that is neither a command nor the release key.
+    fn key(
+        s: &mut Sluice<&'static str>,
+        id: u32,
+        part: PressPart,
+        name: &'static str,
+        now: Instant,
+    ) -> SluiceOutcome<&'static str> {
+        s.on_key(id, part, false, false, now, || name)
+    }
+
+    fn plain(numbered: Vec<Numbered<&'static str>>) -> Vec<Replay<&'static str>> {
+        numbered.into_iter().map(|n| n.replay).collect()
+    }
+
+    #[test]
+    fn an_open_sluice_leaves_every_key_alone() {
+        let mut s = sluice();
+        let now = t0();
+        assert_eq!(key(&mut s, 1, Down, "a", now).verdict, Verdict::Untouched);
+        assert_eq!(key(&mut s, 1, Up, "a^", now).verdict, Verdict::Untouched);
+        assert_eq!(s.state(), SluiceState::Open);
+    }
+
+    #[test]
+    fn a_closed_sluice_holds_keys_and_replays_them_in_order() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        for (id, part, name) in [(1, Down, "a"), (1, Up, "a^"), (2, Down, "b"), (2, Up, "b^")] {
+            assert_eq!(key(&mut s, id, part, name, now).verdict, Verdict::Hold);
+        }
+        assert_eq!(s.state(), SluiceState::Closed { held: 4 });
+        let out = plain(s.open(Release::Replay, now));
+        assert_eq!(
+            out,
+            vec![
+                Replay::Down("a"),
+                Replay::Up("a^"),
+                Replay::Down("b"),
+                Replay::Up("b^")
+            ]
+        );
+    }
+
+    #[test]
+    fn an_autorepeat_goes_out_as_a_press_of_its_own() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        key(&mut s, 1, Repeat, "a+", now);
+        key(&mut s, 1, Up, "a^", now);
+        let out = plain(s.open(Release::Replay, now));
+        assert_eq!(
+            out,
+            vec![
+                Replay::Down("a"),
+                Replay::RepeatAsPress("a+"),
+                Replay::Up("a^")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_press_that_went_down_before_closing_keeps_its_repeats_and_key_up() {
+        let mut s = sluice();
+        let now = t0();
+        assert_eq!(key(&mut s, 1, Down, "a", now).verdict, Verdict::Untouched);
+        s.close(now);
+        assert_eq!(key(&mut s, 1, Repeat, "a+", now).verdict, Verdict::Untouched);
+        assert_eq!(key(&mut s, 1, Up, "a^", now).verdict, Verdict::Untouched);
+        assert_eq!(s.state(), SluiceState::Closed { held: 0 });
+    }
+
+    #[test]
+    fn a_command_acts_at_once_while_the_held_keys_wait() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        let c = s.on_key(8, Down, true, false, now, || "cmd-c");
+        assert_eq!(c.verdict, Verdict::Untouched);
+        assert!(c.release.is_empty());
+        // Its key-up stays with its press.
+        let c_up = s.on_key(8, Up, true, false, now, || "cmd-c^");
+        assert_eq!(c_up.verdict, Verdict::Untouched);
+        assert_eq!(s.state(), SluiceState::Closed { held: 1 });
+    }
+
+    #[test]
+    fn a_command_can_send_the_held_keys_first() {
+        let mut s = Sluice::new(SluiceConfig {
+            commands: Interrupt::FlushFirst,
+            ..SluiceConfig::default()
+        });
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        key(&mut s, 1, Up, "a^", now);
+        let c = s.on_key(8, Down, true, false, now, || "cmd-c");
+        assert_eq!(c.verdict, Verdict::PassAfter);
+        assert_eq!(c.release, vec![Replay::Down("a"), Replay::Up("a^")]);
+        // Still closed: the next letter waits again.
+        assert_eq!(key(&mut s, 2, Down, "b", now).verdict, Verdict::Hold);
+        assert_eq!(s.state(), SluiceState::Closed { held: 1 });
+    }
+
+    #[test]
+    fn a_click_follows_its_policy() {
+        let now = t0();
+        let mut alongside = sluice();
+        alongside.close(now);
+        key(&mut alongside, 1, Down, "a", now);
+        assert!(alongside.on_click().is_empty());
+        assert_eq!(alongside.state(), SluiceState::Closed { held: 1 });
+
+        let mut first = Sluice::new(SluiceConfig {
+            clicks: Interrupt::FlushFirst,
+            ..SluiceConfig::default()
+        });
+        first.close(now);
+        key(&mut first, 1, Down, "a", now);
+        assert_eq!(first.on_click(), vec![Replay::Down("a")]);
+        assert_eq!(first.state(), SluiceState::Closed { held: 0 });
+    }
+
+    #[test]
+    fn escape_opens_at_once_with_itself_behind_the_held_keys() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        let esc = s.on_key(53, Down, false, true, now, || "esc");
+        assert_eq!(esc.verdict, Verdict::PassAfter);
+        assert_eq!(esc.release, vec![Replay::Down("a")]);
+        assert_eq!(s.state(), SluiceState::Open);
+        // The key-up of a held press, after opening, passes.
+        assert_eq!(key(&mut s, 1, Up, "a^", now).verdict, Verdict::Untouched);
+    }
+
+    #[test]
+    fn escape_with_nothing_held_just_opens() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        let esc = s.on_key(53, Down, false, true, now, || "esc");
+        assert_eq!(esc.verdict, Verdict::Untouched);
+        assert_eq!(s.state(), SluiceState::Open);
+    }
+
+    #[test]
+    fn drop_discards_the_held_keys() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        assert!(s.open(Release::Drop, now).is_empty());
+        assert_eq!(s.state(), SluiceState::Open);
+        assert_eq!(key(&mut s, 1, Up, "a^", now).verdict, Verdict::Untouched);
+    }
+
+    #[test]
+    fn opening_with_nothing_held_opens_at_once() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        assert!(s.open(Release::Replay, now).is_empty());
+        assert_eq!(s.state(), SluiceState::Open);
+    }
+
+    #[test]
+    fn keys_typed_while_draining_follow_the_replayed_ones() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        key(&mut s, 1, Up, "a^", now);
+        let out = s.open(Release::Replay, now);
+        let seqs: Vec<u32> = out.iter().map(|n| n.seq).collect();
+        assert_eq!(seqs.len(), 2);
+        assert!(seqs[0] > 0 && seqs[1] > seqs[0]);
+        assert_eq!(s.state(), SluiceState::Draining { held: 0 });
+        // Typed while the replay is on its way: held, even a command
+        // that would flush.
+        assert_eq!(key(&mut s, 2, Down, "b", now).verdict, Verdict::Hold);
+        // The first replayed event back: still draining.
+        assert!(s.on_replayed(seqs[0]).is_empty());
+        assert_eq!(s.state(), SluiceState::Draining { held: 1 });
+        // The last one back: what was typed meanwhile goes out behind it.
+        assert_eq!(s.on_replayed(seqs[1]), vec![Replay::Down("b")]);
+        assert_eq!(s.state(), SluiceState::Open);
+        // b's key-up came after opening: it passes.
+        assert_eq!(key(&mut s, 2, Up, "b^", now).verdict, Verdict::Untouched);
+    }
+
+    #[test]
+    fn closing_while_draining_keeps_holding_afterwards() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        let out = s.open(Release::Replay, now);
+        s.close(now);
+        key(&mut s, 2, Down, "b", now);
+        assert!(s.on_replayed(out.last().unwrap().seq).is_empty());
+        assert_eq!(s.state(), SluiceState::Closed { held: 1 });
+    }
+
+    #[test]
+    fn the_sluice_opens_by_itself_after_max_hold() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        assert_eq!(s.next_deadline(), Some(now + Duration::from_secs(20)));
+        assert!(s.tick(now + Duration::from_secs(19)).is_empty());
+        let out = plain(s.tick(now + Duration::from_secs(20)));
+        assert_eq!(out, vec![Replay::Down("a")]);
+        assert_eq!(s.state(), SluiceState::Draining { held: 0 });
+    }
+
+    #[test]
+    fn a_lost_replay_stops_the_draining_after_its_timeout() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        s.open(Release::Replay, now);
+        key(&mut s, 2, Down, "b", now);
+        assert_eq!(s.next_deadline(), Some(now + Duration::from_secs(1)));
+        let out = plain(s.tick(now + Duration::from_secs(1)));
+        assert_eq!(out, vec![Replay::Down("b")]);
+        assert_eq!(s.state(), SluiceState::Open);
+    }
+
+    #[test]
+    fn too_many_held_events_open_the_sluice() {
+        let mut s = Sluice::new(SluiceConfig {
+            max_events: 2,
+            ..SluiceConfig::default()
+        });
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        key(&mut s, 1, Up, "a^", now);
+        let third = key(&mut s, 2, Down, "b", now);
+        assert_eq!(third.verdict, Verdict::PassAfter);
+        assert_eq!(third.release, vec![Replay::Down("a"), Replay::Up("a^")]);
+        assert_eq!(s.state(), SluiceState::Open);
+    }
+
+    #[test]
+    fn a_disabled_tap_lets_everything_out() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        assert_eq!(s.forget(), vec![Replay::Down("a")]);
+        assert_eq!(s.state(), SluiceState::Open);
+        assert_eq!(s.next_deadline(), None);
+    }
+}
