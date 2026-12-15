@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 use handy_keys::{HotkeyManager, HotkeyState, Release, SluiceConfig, SluiceState};
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop};
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventTapCallBack, CGEventTapLocation,
-    CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
+    CGEvent, CGEventField, CGEventFlags, CGEventTapCallBack, CGEventTapLocation, CGEventTapOptions,
+    CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 
 const VK_A: u16 = 0x00;
@@ -109,7 +109,10 @@ fn start_sink() {
             let _ = tx.send(false);
             return;
         };
-        SINK_TAP.store(&*tap as *const CFMachPort as *mut CFMachPort, Ordering::SeqCst);
+        SINK_TAP.store(
+            &*tap as *const CFMachPort as *mut CFMachPort,
+            Ordering::SeqCst,
+        );
         let source = CFMachPort::new_run_loop_source(None, Some(&tap), 0).expect("source");
         let run_loop = CFRunLoop::current().expect("run loop");
         run_loop.add_source(Some(&source), unsafe {
@@ -141,7 +144,9 @@ fn tap(key: u16, flags: CGEventFlags) {
 /// Take what the sink saw of the test keys since the last call.
 fn take_seen() -> Vec<Seen> {
     let mut seen = SEEN.lock().unwrap();
-    seen.drain(..).filter(|s| TEST_KEYS.contains(&s.key)).collect()
+    seen.drain(..)
+        .filter(|s| TEST_KEYS.contains(&s.key))
+        .collect()
 }
 
 fn drain_hotkeys(m: &HotkeyManager) {
@@ -276,7 +281,9 @@ fn gap_round(m: &HotkeyManager, mode: Mode, gap_ms: u64, out: &mut impl Write, r
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let path = args.get(1).expect("usage: sluice_check <results.jsonl> [reps]");
+    let path = args
+        .get(1)
+        .expect("usage: sluice_check <results.jsonl> [reps]");
     let reps: u32 = args.get(2).and_then(|r| r.parse().ok()).unwrap_or(20);
     if path == "--ax" {
         // Only say whether this process may tap and post; touches nothing.
@@ -296,7 +303,12 @@ fn main() {
     let mut out = std::fs::File::create(path).expect("results file");
     start_sink();
     let m = HotkeyManager::new_with_blocking().expect("manager");
-    m.set_sluice_config(SluiceConfig::default()).unwrap();
+    // The check posts its keys from this process: hold them like typed ones.
+    m.set_sluice_config(SluiceConfig {
+        hold_own_events: true,
+        ..SluiceConfig::default()
+    })
+    .unwrap();
     let f19 = m.register("F19".parse().unwrap()).expect("F19");
     thread::sleep(Duration::from_millis(200));
     take_seen();

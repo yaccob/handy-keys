@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::Ordering;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,8 @@ use objc2_core_graphics::{
 use crate::error::{Error, Result};
 use crate::platform::state::{BlockingHotkeys, ListenerState};
 use crate::sluice::{
-    Numbered, Release, Replay, SluiceConfig, SluiceControl, SluiceShared, SluiceState, Verdict,
+    KeyKind, Numbered, Release, Replay, SluiceConfig, SluiceControl, SluiceShared, SluiceState,
+    Verdict,
 };
 use crate::tap_through::{
     self, Current, Flushed, PressPart, TapConfig, TapPhase, TapReporter, TapShared,
@@ -314,10 +315,7 @@ impl SluiceControl for MacSluiceControl {
     }
 
     fn state(&self) -> SluiceState {
-        self.0
-            .state
-            .lock()
-            .map_or(SluiceState::Open, |s| s.state())
+        self.0.state.lock().map_or(SluiceState::Open, |s| s.state())
     }
 
     fn set_config(&self, config: SluiceConfig) {
@@ -334,6 +332,43 @@ impl SluiceControl for MacSluiceControl {
             } else {
                 t.remove(&hotkey);
             }
+        }
+    }
+
+    fn mark(&self) {
+        if let Ok(mut s) = self.0.state.lock() {
+            s.mark();
+        }
+    }
+
+    fn open_to_mark(&self) {
+        if let Ok(mut s) = self.0.state.lock() {
+            post_numbered(s.open_to_mark(Instant::now()));
+        }
+        self.0.wake.notify_all();
+    }
+
+    fn refresh(&self) {
+        if let Ok(mut s) = self.0.state.lock() {
+            s.refresh(Instant::now());
+        }
+        self.0.wake.notify_all();
+    }
+
+    fn set_mark_key(&self, hotkey: Hotkey, on: bool) {
+        if let Ok(mut m) = self.0.marks.lock() {
+            if on {
+                m.insert(hotkey);
+            } else {
+                m.remove(&hotkey);
+            }
+        }
+    }
+
+    fn set_switch_keys(&self, hotkeys: &[Hotkey]) {
+        if let Ok(mut s) = self.0.switches.lock() {
+            s.clear();
+            s.extend(hotkeys.iter().copied());
         }
     }
 }
@@ -357,7 +392,11 @@ fn post_numbered(events: Vec<Numbered<Option<HeldEvent>>>) {
                 if let Some(up) = key_up_of(&e.0) {
                     post(&up, 0);
                 }
-                CGEvent::set_integer_value_field(Some(&e.0), CGEventField::KeyboardEventAutorepeat, 0);
+                CGEvent::set_integer_value_field(
+                    Some(&e.0),
+                    CGEventField::KeyboardEventAutorepeat,
+                    0,
+                );
                 post(&e.0, n.seq);
             }
             _ => {}
@@ -607,14 +646,22 @@ impl CallbackCtx {
         let Ok(mut s) = sl.state.lock() else {
             return (false, false);
         };
-        let out = s.on_key(
-            u32::from(keycode),
-            part,
-            modifiers.intersects(Modifiers::CMD | Modifiers::CTRL),
-            key == Some(Key::Escape),
-            Instant::now(),
-            || HeldEvent::copy(event),
-        );
+        // The caller's own paste and keys pass, unless it asks otherwise.
+        if !s.config().hold_own_events && posted_by_this_process(event) {
+            return (false, false);
+        }
+        let kind = if key == Some(Key::Escape) {
+            KeyKind::Release
+        } else if part == PressPart::Down && sl.is_switch(modifiers, key) {
+            KeyKind::Switch
+        } else if modifiers.intersects(Modifiers::CMD | Modifiers::CTRL) {
+            KeyKind::Command
+        } else {
+            KeyKind::Plain
+        };
+        let out = s.on_key(u32::from(keycode), part, kind, Instant::now(), || {
+            HeldEvent::copy(event)
+        });
         drop(s);
         sl.wake.notify_all();
         let after = out.verdict == Verdict::PassAfter;
@@ -622,11 +669,17 @@ impl CallbackCtx {
         (out.verdict == Verdict::Hold, after)
     }
 
-    /// A blocking hotkey's key-down: closes the sluice if it is a trigger.
+    /// A blocking hotkey's key-down: sets the mark if it is a mark key,
+    /// closes the sluice if it is a trigger.
     fn close_sluice_on_trigger(&self, modifiers: Modifiers, key: Option<Key>) {
         let Some(sl) = &self.sluice else {
             return;
         };
+        if sl.is_mark(modifiers, key) {
+            if let Ok(mut s) = sl.state.lock() {
+                s.mark();
+            }
+        }
         if sl.is_trigger(modifiers, key) {
             if let Ok(mut s) = sl.state.lock() {
                 s.close(Instant::now());
@@ -730,8 +783,7 @@ unsafe extern "C-unwind" fn event_tap_callback(
 
     // What the sluice let out from outside the callback: never judged
     // again; the last of a replay ends its draining.
-    let user_data =
-        CGEvent::integer_value_field(Some(cg_event), CGEventField::EventSourceUserData);
+    let user_data = CGEvent::integer_value_field(Some(cg_event), CGEventField::EventSourceUserData);
     if user_data >> 32 == SLUICE_TAG {
         if let Some(sl) = &ctx.sluice {
             let rest = sl
@@ -767,7 +819,11 @@ unsafe extern "C-unwind" fn event_tap_callback(
         CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown
     ) {
         if let Some(sl) = &ctx.sluice {
-            let out = sl.state.lock().map(|mut s| s.on_click()).unwrap_or_default();
+            let out = sl
+                .state
+                .lock()
+                .map(|mut s| s.on_click())
+                .unwrap_or_default();
             click_flushed = !out.is_empty();
             ctx.post_replays(proxy, out);
         }
@@ -1870,11 +1926,30 @@ mod tap_through_tests {
             flags: CGEventFlags,
             at_ms: u64,
         ) -> bool {
+            // Not posted by any process: as the hardware sends it.
+            self.send_from(0, event_type, keycode, autorepeat, flags, at_ms)
+        }
+
+        /// [`Rig::send`] for an event the process `source_pid` posted.
+        fn send_from(
+            &self,
+            source_pid: i64,
+            event_type: CGEventType,
+            keycode: u16,
+            autorepeat: bool,
+            flags: CGEventFlags,
+            at_ms: u64,
+        ) -> bool {
             let event =
                 CGEvent::new_keyboard_event(None, keycode, event_type != CGEventType::KeyUp)
                     .expect("keyboard event");
             CGEvent::set_type(Some(&event), event_type);
             CGEvent::set_flags(Some(&event), flags);
+            CGEvent::set_integer_value_field(
+                Some(&event),
+                CGEventField::EventSourceUnixProcessID,
+                source_pid,
+            );
             CGEvent::set_integer_value_field(
                 Some(&event),
                 CGEventField::KeyboardEventAutorepeat,
@@ -2137,8 +2212,14 @@ mod tap_through_tests {
         assert!(rig.key(VK_A, Down, 0), "held");
         assert!(rig.key(VK_A, Up, 10), "its key-up too");
         assert!(posted().is_empty());
-        assert_eq!(shared.state.lock().unwrap().state(), SluiceState::Closed { held: 2 });
-        assert!(rig.key(VK_ESCAPE, Down, 20), "esc goes on as a copy behind them");
+        assert_eq!(
+            shared.state.lock().unwrap().state(),
+            SluiceState::Closed { held: 2 }
+        );
+        assert!(
+            rig.key(VK_ESCAPE, Down, 20),
+            "esc goes on as a copy behind them"
+        );
         assert_eq!(
             posted(),
             vec![
@@ -2172,12 +2253,19 @@ mod tap_through_tests {
     #[test]
     fn a_trigger_closes_the_sluice_before_the_next_key() {
         let (rig, shared) = sluiced(&["F19"], true);
-        shared.triggers.lock().unwrap().insert("F19".parse().unwrap());
+        shared
+            .triggers
+            .lock()
+            .unwrap()
+            .insert("F19".parse().unwrap());
         assert!(!rig.key(VK_A, Down, 0), "open: a letter passes");
         rig.key(VK_A, Up, 5);
         assert!(rig.key(VK_F19, Down, 10), "the trigger is its hotkey's");
         assert!(rig.key(VK_A, Down, 15), "the letter right after it is held");
-        assert_eq!(shared.state.lock().unwrap().state(), SluiceState::Closed { held: 1 });
+        assert_eq!(
+            shared.state.lock().unwrap().state(),
+            SluiceState::Closed { held: 1 }
+        );
     }
 
     #[test]
@@ -2188,14 +2276,130 @@ mod tap_through_tests {
         assert_eq!(shared.state.lock().unwrap().state(), SluiceState::Open);
     }
 
+    const VK_TAB: u16 = 0x30;
+    const VK_V: u16 = 0x09;
+
+    fn this_process() -> i64 {
+        i64::from(std::process::id())
+    }
+
+    #[test]
+    fn the_callers_own_paste_passes_a_closed_sluice() {
+        let (rig, shared) = sluiced(&[], false);
+        assert!(rig.key(VK_A, Down, 0), "a typed letter is held");
+        assert!(
+            !rig.send_from(
+                this_process(),
+                CGEventType::KeyDown,
+                VK_V,
+                false,
+                CGEventFlags::MaskCommand,
+                10
+            ),
+            "the caller's own cmd-v passes"
+        );
+        assert!(
+            !rig.send_from(
+                this_process(),
+                CGEventType::KeyUp,
+                VK_V,
+                false,
+                CGEventFlags::MaskCommand,
+                20
+            ),
+            "and its key-up"
+        );
+        assert_eq!(
+            shared.state.lock().unwrap().state(),
+            SluiceState::Closed { held: 1 }
+        );
+        // Unless the caller wants its own events held too (the check program).
+        shared.state.lock().unwrap().set_config(SluiceConfig {
+            hold_own_events: true,
+            ..SluiceConfig::default()
+        });
+        assert!(rig.send_from(
+            this_process(),
+            CGEventType::KeyDown,
+            VK_A,
+            false,
+            CGEventFlags::empty(),
+            30
+        ));
+    }
+
+    #[test]
+    fn a_mark_key_sets_the_mark_in_the_tap() {
+        let (rig, shared) = sluiced(&["F19"], false);
+        shared.marks.lock().unwrap().insert("F19".parse().unwrap());
+        assert!(rig.key(VK_A, Down, 0));
+        assert!(rig.key(VK_A, Up, 5));
+        assert!(rig.key(VK_F19, Down, 10), "the end key is its hotkey's");
+        assert!(rig.key(VK_C, Down, 15), "typed after the end key: held");
+        let before = shared.state.lock().unwrap().open_to_mark(Instant::now());
+        assert_eq!(before.len(), 2, "only what came before the end key");
+    }
+
+    #[test]
+    fn a_window_switch_key_sends_the_held_keys_first() {
+        let (rig, shared) = sluiced(&[], false);
+        shared
+            .switches
+            .lock()
+            .unwrap()
+            .insert("Cmd+Tab".parse().unwrap());
+        shared.state.lock().unwrap().set_config(SluiceConfig {
+            commands: crate::sluice::Interrupt::Hold,
+            ..SluiceConfig::default()
+        });
+        assert!(rig.key(VK_A, Down, 0));
+        assert!(rig.key(VK_A, Up, 5));
+        assert!(
+            rig.send(
+                CGEventType::KeyDown,
+                VK_C,
+                false,
+                CGEventFlags::MaskCommand,
+                8
+            ),
+            "a command is held like any key"
+        );
+        assert!(
+            rig.send(
+                CGEventType::KeyDown,
+                VK_TAB,
+                false,
+                CGEventFlags::MaskCommand,
+                10
+            ),
+            "cmd-tab goes on as a copy behind them"
+        );
+        let out = posted();
+        assert_eq!(out.len(), 4, "a, a-up, cmd-c, then cmd-tab: {out:?}");
+        assert_eq!(out[3].0, VK_TAB);
+        assert_eq!(
+            shared.state.lock().unwrap().state(),
+            SluiceState::Closed { held: 0 }
+        );
+    }
+
     #[test]
     fn a_command_acts_while_the_sluice_holds() {
         let (rig, shared) = sluiced(&[], false);
         assert!(rig.key(VK_A, Down, 0));
         assert!(
-            !rig.send(CGEventType::KeyDown, VK_C, false, CGEventFlags::MaskCommand, 10),
+            !rig.send(
+                CGEventType::KeyDown,
+                VK_C,
+                false,
+                CGEventFlags::MaskCommand,
+                10
+            ),
             "cmd-c passes at once"
         );
-        assert_eq!(shared.state.lock().unwrap().state(), SluiceState::Closed { held: 1 });
+        assert_eq!(
+            shared.state.lock().unwrap().state(),
+            SluiceState::Closed { held: 1 }
+        );
     }
 }

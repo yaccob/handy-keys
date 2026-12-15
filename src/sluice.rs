@@ -14,8 +14,17 @@
 //!   press that went to the application stays with it and passes. Modifier
 //!   changes always pass; a held key-down carries its own flags.
 //! - **Commands** (a key with ⌘ or ⌃) and **mouse clicks** follow
-//!   [`Interrupt`]: act at once while the held keys keep waiting, or send
-//!   the held keys first.
+//!   [`Interrupt`]: act at once while the held keys keep waiting, send the
+//!   held keys first, or (commands) wait in order like any other key.
+//! - **Window switches** (keys the caller names, such as ⌘Tab) send the held
+//!   keys first, to the window they were typed in, and pass; the sluice stays
+//!   closed for the window they switch to.
+//! - **The mark:** the caller, or a mark hotkey's key-down in the tap (an end
+//!   key), marks the queue; [`Sluice::open_to_mark`] lets out what came
+//!   before it and keeps holding the rest, so what the caller inserts for the
+//!   end key goes between the two.
+//! - **The caller's own events** (its paste, its Enter) pass unless
+//!   [`SluiceConfig::hold_own_events`] says otherwise.
 //! - **Opening:** [`Sluice::open`] with [`Release::Replay`] hands back the
 //!   held events, numbered; the backend posts them marked, and the sluice
 //!   stays draining until the last one has come back through the tap
@@ -23,7 +32,8 @@
 //!   follows them. [`Release::Drop`] discards them.
 //! - **By itself:** the release key (Escape) opens at once, itself behind
 //!   the held keys; the sluice also opens after [`SluiceConfig::max_hold`]
-//!   and once [`SluiceConfig::max_events`] are held.
+//!   and once [`SluiceConfig::max_events`] are held; a caller still at work
+//!   refreshes the hold time ([`Sluice::refresh`]).
 
 use std::collections::HashSet;
 use std::sync::{Condvar, Mutex};
@@ -40,6 +50,10 @@ pub(crate) struct SluiceShared<E> {
     pub wake: Condvar,
     /// Blocking hotkeys whose key-down closes the sluice in the tap callback.
     pub triggers: Mutex<HashSet<Hotkey>>,
+    /// Blocking hotkeys whose key-down sets the mark in the tap callback.
+    pub marks: Mutex<HashSet<Hotkey>>,
+    /// Keys that switch the window in front ([`KeyKind::Switch`]).
+    pub switches: Mutex<HashSet<Hotkey>>,
 }
 
 impl<E> SluiceShared<E> {
@@ -48,7 +62,28 @@ impl<E> SluiceShared<E> {
             state: Mutex::new(Sluice::new(SluiceConfig::default())),
             wake: Condvar::new(),
             triggers: Mutex::new(HashSet::new()),
+            marks: Mutex::new(HashSet::new()),
+            switches: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Whether a key-down with these modifiers and this key switches the
+    /// window in front.
+    pub(crate) fn is_switch(&self, modifiers: Modifiers, key: Option<Key>) -> bool {
+        Self::any_matches(&self.switches, modifiers, key)
+    }
+
+    /// Whether a key-down with these modifiers and this key sets the mark.
+    pub(crate) fn is_mark(&self, modifiers: Modifiers, key: Option<Key>) -> bool {
+        Self::any_matches(&self.marks, modifiers, key)
+    }
+
+    fn any_matches(set: &Mutex<HashSet<Hotkey>>, modifiers: Modifiers, key: Option<Key>) -> bool {
+        key.is_some()
+            && set.lock().is_ok_and(|t| {
+                t.iter()
+                    .any(|h| h.key == key && h.modifiers.matches(modifiers))
+            })
     }
 
     /// Whether a key-down with these modifiers and this key is a trigger's.
@@ -68,6 +103,11 @@ pub(crate) trait SluiceControl: Send + Sync {
     fn state(&self) -> SluiceState;
     fn set_config(&self, config: SluiceConfig);
     fn set_trigger(&self, hotkey: Hotkey, on: bool);
+    fn mark(&self);
+    fn open_to_mark(&self);
+    fn refresh(&self);
+    fn set_mark_key(&self, hotkey: Hotkey, on: bool);
+    fn set_switch_keys(&self, hotkeys: &[Hotkey]);
 }
 
 /// What a command key or a mouse click does while keys are held.
@@ -77,6 +117,23 @@ pub enum Interrupt {
     PassAlongside,
     /// The held keys go out first, then it; the sluice stays closed.
     FlushFirst,
+    /// It is held like any other key and goes out in the order typed.
+    Hold,
+}
+
+/// What kind of key a key-down is, for the sluice. The tap decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyKind {
+    /// Any key that is none of the others.
+    Plain,
+    /// A key with ⌘ or ⌃: follows [`SluiceConfig::commands`].
+    Command,
+    /// The release key (Escape): opens the sluice at once, itself behind.
+    Release,
+    /// A key that switches the window in front (⌘Tab on macOS): the held
+    /// keys go out first, to the window they were typed in, then it acts;
+    /// the sluice stays closed for the window it switches to.
+    Switch,
 }
 
 /// How the sluice behaves.
@@ -93,6 +150,10 @@ pub struct SluiceConfig {
     /// How long replayed events may take to come back through the tap
     /// before the sluice stops waiting for them.
     pub drain_timeout: Duration,
+    /// Whether events this process posts itself (its own paste, its own
+    /// Enter) are held like typed keys. Off: they always pass, so a caller
+    /// can insert its text while the sluice holds what the user typed.
+    pub hold_own_events: bool,
 }
 
 impl Default for SluiceConfig {
@@ -103,6 +164,7 @@ impl Default for SluiceConfig {
             commands: Interrupt::PassAlongside,
             clicks: Interrupt::PassAlongside,
             drain_timeout: Duration::from_secs(1),
+            hold_own_events: false,
         }
     }
 }
@@ -120,9 +182,13 @@ pub enum Release {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SluiceState {
     Open,
-    Closed { held: usize },
+    Closed {
+        held: usize,
+    },
     /// Replayed events are on their way; keys typed meanwhile wait.
-    Draining { held: usize },
+    Draining {
+        held: usize,
+    },
 }
 
 /// One held event, as it goes out again.
@@ -178,7 +244,9 @@ pub(crate) struct Numbered<E> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Gate {
     Open,
-    Closed { since: Instant },
+    Closed {
+        since: Instant,
+    },
     Draining {
         last_seq: u32,
         since: Instant,
@@ -193,6 +261,16 @@ struct Held<E> {
     event: E,
 }
 
+impl<E> Held<E> {
+    fn into_replay(self) -> Replay<E> {
+        match self.part {
+            PressPart::Down => Replay::Down(self.event),
+            PressPart::Repeat => Replay::RepeatAsPress(self.event),
+            PressPart::Up => Replay::Up(self.event),
+        }
+    }
+}
+
 /// The sluice of one listener.
 #[derive(Debug)]
 pub(crate) struct Sluice<E> {
@@ -202,6 +280,9 @@ pub(crate) struct Sluice<E> {
     /// Keys whose key-down was held: their repeats and key-up are held too.
     held_presses: HashSet<u32>,
     next_seq: u32,
+    /// Where the caller's mark stands in the queue: what was held before it
+    /// goes out with [`Sluice::open_to_mark`].
+    mark: Option<usize>,
 }
 
 impl<E> Sluice<E> {
@@ -212,11 +293,79 @@ impl<E> Sluice<E> {
             queue: Vec::new(),
             held_presses: HashSet::new(),
             next_seq: 1,
+            mark: None,
+        }
+    }
+
+    /// Mark the queue's end: what is held now goes out first with
+    /// [`Sluice::open_to_mark`], what is typed from now on stays. The first
+    /// mark of a closing wins; a mark while open is ignored.
+    pub(crate) fn mark(&mut self) {
+        let closed = matches!(
+            self.gate,
+            Gate::Closed { .. }
+                | Gate::Draining {
+                    then_closed: Some(_),
+                    ..
+                }
+        );
+        if closed && self.mark.is_none() {
+            self.mark = Some(self.queue.len());
+        }
+    }
+
+    /// Let out what was held before the mark, keep the rest, and close
+    /// again once the replay has come back through the tap. Without a mark,
+    /// nothing goes out.
+    pub(crate) fn open_to_mark(&mut self, now: Instant) -> Vec<Numbered<E>> {
+        let Gate::Closed { since } = self.gate else {
+            return Vec::new();
+        };
+        let Some(at) = self.mark.take() else {
+            return Vec::new();
+        };
+        let at = at.min(self.queue.len());
+        if at == 0 {
+            return Vec::new();
+        }
+        let first: Vec<Held<E>> = self.queue.drain(..at).collect();
+        let mut out = Vec::with_capacity(first.len());
+        for held in first {
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1).max(1);
+            out.push(Numbered {
+                seq,
+                replay: held.into_replay(),
+            });
+        }
+        let last_seq = out.last().map_or(0, |n| n.seq);
+        self.gate = Gate::Draining {
+            last_seq,
+            since: now,
+            then_closed: Some(since),
+        };
+        out
+    }
+
+    /// The caller is still at work: a closed sluice counts its hold time
+    /// from now.
+    pub(crate) fn refresh(&mut self, now: Instant) {
+        match &mut self.gate {
+            Gate::Closed { since } => *since = now,
+            Gate::Draining {
+                then_closed: Some(closed),
+                ..
+            } => *closed = now,
+            _ => {}
         }
     }
 
     pub(crate) fn set_config(&mut self, config: SluiceConfig) {
         self.config = config;
+    }
+
+    pub(crate) fn config(&self) -> SluiceConfig {
+        self.config
     }
 
     pub(crate) fn state(&self) -> SluiceState {
@@ -245,14 +394,8 @@ impl<E> Sluice<E> {
     /// as gone out.
     fn take_all(&mut self) -> Vec<Replay<E>> {
         self.held_presses.clear();
-        self.queue
-            .drain(..)
-            .map(|h| match h.part {
-                PressPart::Down => Replay::Down(h.event),
-                PressPart::Repeat => Replay::RepeatAsPress(h.event),
-                PressPart::Up => Replay::Up(h.event),
-            })
-            .collect()
+        self.mark = None;
+        self.queue.drain(..).map(Held::into_replay).collect()
     }
 
     /// Hand out everything held, numbered, and wait for the last one to come
@@ -287,18 +430,18 @@ impl<E> Sluice<E> {
         SluiceOutcome { release, verdict }
     }
 
-    /// A key event no hotkey claimed. `command`: it carries ⌘ or ⌃.
-    /// `release_key`: it is the key that opens the sluice at once (Escape).
-    /// `copy` makes the copy that is held.
+    /// A key event no hotkey claimed, of the given [`KeyKind`] (only a
+    /// key-down's kind matters). `copy` makes the copy that is held.
     pub(crate) fn on_key(
         &mut self,
         key_id: u32,
         part: PressPart,
-        command: bool,
-        release_key: bool,
+        kind: KeyKind,
         _now: Instant,
         copy: impl FnOnce() -> E,
     ) -> SluiceOutcome<E> {
+        let command = kind == KeyKind::Command;
+        let release_key = kind == KeyKind::Release;
         let draining = match self.gate {
             Gate::Open => return SluiceOutcome::untouched(),
             Gate::Closed { .. } => false,
@@ -332,8 +475,11 @@ impl<E> Sluice<E> {
             match self.config.commands {
                 Interrupt::PassAlongside => return SluiceOutcome::untouched(),
                 Interrupt::FlushFirst if !draining => return self.release_ahead(),
-                Interrupt::FlushFirst => {}
+                Interrupt::FlushFirst | Interrupt::Hold => {}
             }
+        }
+        if kind == KeyKind::Switch && !draining {
+            return self.release_ahead();
         }
         if !draining && self.queue.len() >= self.config.max_events {
             self.gate = Gate::Open;
@@ -367,6 +513,7 @@ impl<E> Sluice<E> {
                     self.queue.clear();
                     self.held_presses.clear();
                 }
+                self.mark = None;
                 self.gate = Gate::Draining {
                     last_seq,
                     since,
@@ -378,6 +525,7 @@ impl<E> Sluice<E> {
                 if release == Release::Drop || self.queue.is_empty() {
                     self.queue.clear();
                     self.held_presses.clear();
+                    self.mark = None;
                     self.gate = Gate::Open;
                     return Vec::new();
                 }
@@ -483,7 +631,7 @@ mod tests {
         name: &'static str,
         now: Instant,
     ) -> SluiceOutcome<&'static str> {
-        s.on_key(id, part, false, false, now, || name)
+        s.on_key(id, part, KeyKind::Plain, now, || name)
     }
 
     fn plain(numbered: Vec<Numbered<&'static str>>) -> Vec<Replay<&'static str>> {
@@ -545,7 +693,10 @@ mod tests {
         let now = t0();
         assert_eq!(key(&mut s, 1, Down, "a", now).verdict, Verdict::Untouched);
         s.close(now);
-        assert_eq!(key(&mut s, 1, Repeat, "a+", now).verdict, Verdict::Untouched);
+        assert_eq!(
+            key(&mut s, 1, Repeat, "a+", now).verdict,
+            Verdict::Untouched
+        );
         assert_eq!(key(&mut s, 1, Up, "a^", now).verdict, Verdict::Untouched);
         assert_eq!(s.state(), SluiceState::Closed { held: 0 });
     }
@@ -556,11 +707,11 @@ mod tests {
         let now = t0();
         s.close(now);
         key(&mut s, 1, Down, "a", now);
-        let c = s.on_key(8, Down, true, false, now, || "cmd-c");
+        let c = s.on_key(8, Down, KeyKind::Command, now, || "cmd-c");
         assert_eq!(c.verdict, Verdict::Untouched);
         assert!(c.release.is_empty());
         // Its key-up stays with its press.
-        let c_up = s.on_key(8, Up, true, false, now, || "cmd-c^");
+        let c_up = s.on_key(8, Up, KeyKind::Command, now, || "cmd-c^");
         assert_eq!(c_up.verdict, Verdict::Untouched);
         assert_eq!(s.state(), SluiceState::Closed { held: 1 });
     }
@@ -575,7 +726,7 @@ mod tests {
         s.close(now);
         key(&mut s, 1, Down, "a", now);
         key(&mut s, 1, Up, "a^", now);
-        let c = s.on_key(8, Down, true, false, now, || "cmd-c");
+        let c = s.on_key(8, Down, KeyKind::Command, now, || "cmd-c");
         assert_eq!(c.verdict, Verdict::PassAfter);
         assert_eq!(c.release, vec![Replay::Down("a"), Replay::Up("a^")]);
         // Still closed: the next letter waits again.
@@ -608,7 +759,7 @@ mod tests {
         let now = t0();
         s.close(now);
         key(&mut s, 1, Down, "a", now);
-        let esc = s.on_key(53, Down, false, true, now, || "esc");
+        let esc = s.on_key(53, Down, KeyKind::Release, now, || "esc");
         assert_eq!(esc.verdict, Verdict::PassAfter);
         assert_eq!(esc.release, vec![Replay::Down("a")]);
         assert_eq!(s.state(), SluiceState::Open);
@@ -621,7 +772,7 @@ mod tests {
         let mut s = sluice();
         let now = t0();
         s.close(now);
-        let esc = s.on_key(53, Down, false, true, now, || "esc");
+        let esc = s.on_key(53, Down, KeyKind::Release, now, || "esc");
         assert_eq!(esc.verdict, Verdict::Untouched);
         assert_eq!(s.state(), SluiceState::Open);
     }
@@ -725,6 +876,166 @@ mod tests {
         assert_eq!(third.verdict, Verdict::PassAfter);
         assert_eq!(third.release, vec![Replay::Down("a"), Replay::Up("a^")]);
         assert_eq!(s.state(), SluiceState::Open);
+    }
+
+    // --- For dictation (rule 280: every key in the order typed, except the
+    // caller's own, clicks and window switches) ---
+
+    fn held_commands() -> Sluice<&'static str> {
+        Sluice::new(SluiceConfig {
+            commands: Interrupt::Hold,
+            ..SluiceConfig::default()
+        })
+    }
+
+    #[test]
+    fn a_held_command_waits_in_order_with_the_other_keys() {
+        let mut s = held_commands();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        let c = s.on_key(8, Down, KeyKind::Command, now, || "cmd-c");
+        assert_eq!(c.verdict, Verdict::Hold);
+        assert_eq!(
+            s.on_key(8, Up, KeyKind::Command, now, || "cmd-c^").verdict,
+            Verdict::Hold
+        );
+        key(&mut s, 2, Down, "b", now);
+        assert_eq!(
+            plain(s.open(Release::Replay, now)),
+            vec![
+                Replay::Down("a"),
+                Replay::Down("cmd-c"),
+                Replay::Up("cmd-c^"),
+                Replay::Down("b")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_window_switch_sends_the_held_keys_first_and_stays_closed() {
+        let mut s = held_commands();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        key(&mut s, 1, Up, "a^", now);
+        let tab = s.on_key(48, Down, KeyKind::Switch, now, || "cmd-tab");
+        assert_eq!(tab.verdict, Verdict::PassAfter);
+        assert_eq!(tab.release, vec![Replay::Down("a"), Replay::Up("a^")]);
+        // Its key-up and repeats pass with it.
+        assert_eq!(
+            s.on_key(48, Up, KeyKind::Switch, now, || "tab^").verdict,
+            Verdict::Untouched
+        );
+        // Typed in the window it switched to: held again.
+        assert_eq!(key(&mut s, 2, Down, "b", now).verdict, Verdict::Hold);
+        assert_eq!(s.state(), SluiceState::Closed { held: 1 });
+    }
+
+    #[test]
+    fn a_window_switch_with_nothing_held_passes_untouched() {
+        let mut s = held_commands();
+        let now = t0();
+        s.close(now);
+        let tab = s.on_key(48, Down, KeyKind::Switch, now, || "cmd-tab");
+        assert_eq!(tab.verdict, Verdict::Untouched);
+        assert!(tab.release.is_empty());
+        assert_eq!(s.state(), SluiceState::Closed { held: 0 });
+    }
+
+    #[test]
+    fn a_mark_splits_the_release_at_the_end_key() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        key(&mut s, 1, Up, "a^", now);
+        s.mark();
+        key(&mut s, 2, Down, "b", now);
+        key(&mut s, 2, Up, "b^", now);
+        let first = s.open_to_mark(now);
+        assert_eq!(
+            first.iter().map(|n| n.replay.clone()).collect::<Vec<_>>(),
+            vec![Replay::Down("a"), Replay::Up("a^")]
+        );
+        assert_eq!(s.state(), SluiceState::Draining { held: 2 });
+        // Typed while the first part is on its way: held behind the rest.
+        key(&mut s, 3, Down, "c", now);
+        assert!(s.on_replayed(first.last().unwrap().seq).is_empty());
+        assert_eq!(s.state(), SluiceState::Closed { held: 3 });
+        assert_eq!(
+            plain(s.open(Release::Replay, now)),
+            vec![Replay::Down("b"), Replay::Up("b^"), Replay::Down("c")]
+        );
+    }
+
+    #[test]
+    fn the_first_mark_of_a_closing_wins() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        s.mark();
+        key(&mut s, 2, Down, "b", now);
+        s.mark();
+        assert_eq!(plain(s.open_to_mark(now)), vec![Replay::Down("a")]);
+    }
+
+    #[test]
+    fn without_a_mark_nothing_goes_out_to_the_mark() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        assert!(s.open_to_mark(now).is_empty());
+        assert_eq!(s.state(), SluiceState::Closed { held: 1 });
+    }
+
+    #[test]
+    fn a_mark_with_nothing_before_it_lets_nothing_out_and_is_used_up() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        s.mark();
+        key(&mut s, 1, Down, "a", now);
+        assert!(s.open_to_mark(now).is_empty());
+        assert_eq!(s.state(), SluiceState::Closed { held: 1 });
+        // Used up: a second call lets nothing out either.
+        assert!(s.open_to_mark(now).is_empty());
+        assert_eq!(plain(s.open(Release::Replay, now)), vec![Replay::Down("a")]);
+    }
+
+    #[test]
+    fn a_mark_while_open_is_ignored_and_opening_clears_one() {
+        let mut s = sluice();
+        let now = t0();
+        s.mark();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        assert!(s.open_to_mark(now).is_empty());
+        s.mark();
+        let out = s.open(Release::Replay, now);
+        s.on_replayed(out.last().unwrap().seq);
+        assert_eq!(s.state(), SluiceState::Open);
+        // The next closing starts without the old mark.
+        s.close(now);
+        key(&mut s, 2, Down, "b", now);
+        assert!(s.open_to_mark(now).is_empty());
+    }
+
+    #[test]
+    fn refreshing_keeps_a_closed_sluice_from_opening_by_itself() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        s.refresh(now + Duration::from_secs(15));
+        assert!(s.tick(now + Duration::from_secs(25)).is_empty());
+        assert_eq!(s.state(), SluiceState::Closed { held: 1 });
+        assert_eq!(
+            plain(s.tick(now + Duration::from_secs(35))),
+            vec![Replay::Down("a")]
+        );
     }
 
     #[test]

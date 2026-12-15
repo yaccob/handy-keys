@@ -419,6 +419,45 @@ impl HotkeyManager {
 
     /// Make a registered hotkey's key-down close the sluice right in the tap,
     /// before any key after it is judged.
+    /// Mark the sluice's queue now: what it holds so far goes out with
+    /// [`HotkeyManager::open_sluice_to_mark`], what is typed from now on
+    /// stays. The first mark of a closing wins.
+    pub fn mark_sluice(&self) -> Result<()> {
+        self.sluice()?.mark();
+        Ok(())
+    }
+
+    /// Let out what the sluice held before its mark, in order, and keep
+    /// holding the rest; without a mark nothing goes out.
+    pub fn open_sluice_to_mark(&self) -> Result<()> {
+        self.sluice()?.open_to_mark();
+        Ok(())
+    }
+
+    /// The caller is still at work: a closed sluice counts its hold time
+    /// ([`SluiceConfig::max_hold`]) from now.
+    pub fn refresh_sluice(&self) -> Result<()> {
+        self.sluice()?.refresh();
+        Ok(())
+    }
+
+    /// Make a registered hotkey's key-down set the sluice's mark right in
+    /// the tap (an end key: what was typed before it goes out before what
+    /// it appends).
+    pub fn set_sluice_mark(&self, id: HotkeyId, on: bool) -> Result<()> {
+        let hotkey = self.get_hotkey(id).ok_or(Error::HotkeyNotFound(id))?;
+        self.sluice()?.set_mark_key(hotkey, on);
+        Ok(())
+    }
+
+    /// The keys that switch the window in front: their key-down sends what
+    /// the sluice holds first, to the window it was typed in, and passes;
+    /// the sluice stays closed. They need not be registered.
+    pub fn set_sluice_switch_keys(&self, hotkeys: &[Hotkey]) -> Result<()> {
+        self.sluice()?.set_switch_keys(hotkeys);
+        Ok(())
+    }
+
     pub fn set_sluice_trigger(&self, id: HotkeyId, on: bool) -> Result<()> {
         let hotkey = self.get_hotkey(id).ok_or(Error::HotkeyNotFound(id))?;
         self.sluice()?.set_trigger(hotkey, on);
