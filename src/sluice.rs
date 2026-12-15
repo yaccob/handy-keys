@@ -104,6 +104,7 @@ pub(crate) trait SluiceControl: Send + Sync {
     fn set_config(&self, config: SluiceConfig);
     fn set_trigger(&self, hotkey: Hotkey, on: bool);
     fn mark(&self);
+    fn held_before_mark(&self) -> usize;
     fn open_to_mark(&self);
     fn refresh(&self);
     fn set_mark_key(&self, hotkey: Hotkey, on: bool);
@@ -345,6 +346,15 @@ impl<E> Sluice<E> {
             then_closed: Some(since),
         };
         out
+    }
+
+    /// How many held events came before the mark (none without one).
+    pub(crate) fn held_before_mark(&self) -> usize {
+        Self::before_mark(self.mark, self.queue.len())
+    }
+
+    fn before_mark(mark: Option<usize>, held: usize) -> usize {
+        mark.map_or(0, |at| at.min(held))
     }
 
     /// The caller is still at work: a closed sluice counts its hold time
@@ -967,6 +977,21 @@ mod tests {
             plain(s.open(Release::Replay, now)),
             vec![Replay::Down("b"), Replay::Up("b^"), Replay::Down("c")]
         );
+    }
+
+    #[test]
+    fn the_caller_learns_how_many_events_came_before_the_mark() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        assert_eq!(s.held_before_mark(), 0, "no mark yet");
+        key(&mut s, 1, Up, "a^", now);
+        s.mark();
+        key(&mut s, 2, Down, "b", now);
+        assert_eq!(s.held_before_mark(), 2);
+        s.open_to_mark(now);
+        assert_eq!(s.held_before_mark(), 0, "the mark is used up");
     }
 
     #[test]

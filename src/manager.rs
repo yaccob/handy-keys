@@ -427,6 +427,12 @@ impl HotkeyManager {
         Ok(())
     }
 
+    /// How many held events came before the sluice's mark (none without
+    /// one): whether the caller has to split what it inserts for them.
+    pub fn sluice_held_before_mark(&self) -> Result<usize> {
+        Ok(self.sluice()?.held_before_mark())
+    }
+
     /// Let out what the sluice held before its mark, in order, and keep
     /// holding the rest; without a mark nothing goes out.
     pub fn open_sluice_to_mark(&self) -> Result<()> {

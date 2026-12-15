@@ -341,6 +341,10 @@ impl SluiceControl for MacSluiceControl {
         }
     }
 
+    fn held_before_mark(&self) -> usize {
+        self.0.state.lock().map_or(0, |s| s.held_before_mark())
+    }
+
     fn open_to_mark(&self) {
         if let Ok(mut s) = self.0.state.lock() {
             post_numbered(s.open_to_mark(Instant::now()));
