@@ -39,7 +39,7 @@ use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use evdev::{EventType, InputEvent, KeyCode};
@@ -49,6 +49,26 @@ use crate::sluice::{
     SluiceState,
 };
 use crate::types::{Hotkey, Key, Modifiers};
+
+/// A lock that a panic elsewhere left poisoned still holds what the sluice
+/// keeps: taking it over loses nothing held (a poisoned lock read as "open"
+/// would never let those keys out).
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The key DanyWhere puts between a modifier going down and up again where
+/// nothing else would come between (see [`held_frames`]): `KEY_UNKNOWN`, to
+/// which no keymap of xkeyboard-config gives a symbol. Alt pressed and
+/// released alone puts the focus into the menu bar (Firefox, KDE's
+/// applications), Super alone opens GNOME's overview; any other key between
+/// them makes them a combination, which does nothing here. The clones are
+/// made with it among their keys.
+pub(crate) const MASK_KEY: u16 = KeyCode::KEY_UNKNOWN.0;
+
+/// The modifiers whose tap alone does something (Alt, Super): lifted or put
+/// back down only with the mask key beside them.
+const TAPPABLE: Modifiers = Modifiers::OPT.union(Modifiers::CMD);
 
 const KEY_RELEASED: i32 = 0;
 const KEY_PRESSED: i32 = 1;
@@ -130,46 +150,51 @@ impl LinuxSluice {
                 std::mem::size_of::<u64>(),
             );
         }
-        self.outbox
-            .lock()
-            .map(|mut o| std::mem::take(&mut *o))
-            .unwrap_or_default()
+        std::mem::take(&mut *lock(&self.outbox))
     }
 
     fn post(&self, events: Vec<Numbered<HeldKey>>) {
         if events.is_empty() {
             return;
         }
-        if let Ok(mut o) = self.outbox.lock() {
-            o.extend(events);
-        }
+        lock(&self.outbox).extend(events);
         self.wake_listener();
     }
 
     /// Whether a device's keys are the caller's own (by its name).
     pub(crate) fn is_own_source(&self, name: &str) -> bool {
-        self.own_sources.lock().is_ok_and(|own| {
-            own.iter()
-                .any(|n| !n.is_empty() && name.starts_with(n.as_str()))
-        })
+        lock(&self.own_sources)
+            .iter()
+            .any(|n| !n.is_empty() && name.starts_with(n.as_str()))
+    }
+
+    /// Whether Super alone is a window switch: then every key with Super is
+    /// one too.
+    pub(crate) fn super_switches(&self) -> bool {
+        lock(&self.shared.switches)
+            .iter()
+            .any(|h| h.key.is_none() && h.modifiers.intersects(Modifiers::CMD))
     }
 
     /// Whether a modifier's key-down, with these modifiers down now, is a
     /// window switch of modifiers only ("Super").
     pub(crate) fn is_modifier_switch(&self, modifiers: Modifiers) -> bool {
-        self.shared.switches.lock().is_ok_and(|s| {
-            s.iter().any(|h| {
-                h.key.is_none() && !h.modifiers.is_empty() && h.modifiers.matches(modifiers)
-            })
-        })
+        lock(&self.shared.switches)
+            .iter()
+            .any(|h| h.key.is_none() && !h.modifiers.is_empty() && h.modifiers.matches(modifiers))
     }
 }
 
 /// What kind of key a key-down is, for the sluice on Linux. A switch comes
 /// first, so that Alt+Escape (GNOME's switch of windows) isn't the release
-/// key; then Escape; then a key with Ctrl or Super is a command.
+/// key, and every key with Super is one where "Super" alone is a switch
+/// ([`LinuxSluice::is_modifier_switch`]): Super+L locks the screen, Super
+/// with a digit, an arrow or Tab switches, and none of them may wait for the
+/// dictation's end; then Escape; then a key with Ctrl is a command.
 pub(crate) fn kind_of(sluice: &LinuxSluice, modifiers: Modifiers, key: Option<Key>) -> KeyKind {
-    if sluice.shared.is_switch(modifiers, key) {
+    if sluice.shared.is_switch(modifiers, key)
+        || (modifiers.intersects(Modifiers::CMD) && sluice.super_switches())
+    {
         KeyKind::Switch
     } else if key == Some(Key::Escape) {
         KeyKind::Release
@@ -181,106 +206,83 @@ pub(crate) fn kind_of(sluice: &LinuxSluice, modifiers: Modifiers, key: Option<Ke
 }
 
 /// The manager's handle on the sluice.
-/// The mask key: a key without a meaning, for a modifier lifted or pressed
-/// again around a key that goes out without it.
-#[allow(dead_code)]
-pub(crate) const MASK_KEY: u16 = KeyCode::KEY_UNKNOWN.0;
-
 pub(crate) struct LinuxSluiceControl(pub Arc<LinuxSluice>);
 
 impl SluiceControl for LinuxSluiceControl {
-    fn gate(&self) -> Arc<SluiceGate> {
-        Arc::clone(&self.0.shared.gate)
-    }
-
     fn close(&self) {
-        if let Ok(mut s) = self.0.shared.state.lock() {
-            s.close(Instant::now());
-        }
+        let mut s = lock(&self.0.shared.state);
+        s.close(Instant::now());
     }
 
     fn open(&self, release: Release) {
         // Handed out under the lock: a key the listener judges meanwhile
         // finds the sluice draining and waits behind them.
-        if let Ok(mut s) = self.0.shared.state.lock() {
-            let out = s.open(release, Instant::now());
-            self.0.post(out);
-        }
+        let mut s = lock(&self.0.shared.state);
+        let out = s.open(release, Instant::now());
+        self.0.post(out);
     }
 
     fn state(&self) -> SluiceState {
-        self.0
-            .shared
-            .state
-            .lock()
-            .map_or(SluiceState::Open, |s| s.state())
+        lock(&self.0.shared.state).state()
     }
 
     fn set_config(&self, config: SluiceConfig) {
-        if let Ok(mut s) = self.0.shared.state.lock() {
-            s.set_config(config);
-        }
+        let mut s = lock(&self.0.shared.state);
+        s.set_config(config);
     }
 
     fn set_trigger(&self, hotkey: Hotkey, on: bool) {
-        if let Ok(mut t) = self.0.shared.triggers.lock() {
-            if on {
-                t.insert(hotkey);
-            } else {
-                t.remove(&hotkey);
-            }
+        let mut t = lock(&self.0.shared.triggers);
+        if on {
+            t.insert(hotkey);
+        } else {
+            t.remove(&hotkey);
         }
     }
 
     fn mark(&self) {
-        if let Ok(mut s) = self.0.shared.state.lock() {
-            s.mark();
-        }
+        let mut s = lock(&self.0.shared.state);
+        s.mark();
     }
 
     fn held_before_mark(&self) -> usize {
-        self.0
-            .shared
-            .state
-            .lock()
-            .map_or(0, |s| s.held_before_mark())
+        lock(&self.0.shared.state).held_before_mark()
     }
 
     fn open_to_mark(&self) {
-        if let Ok(mut s) = self.0.shared.state.lock() {
-            let out = s.open_to_mark(Instant::now());
-            self.0.post(out);
-        }
+        let mut s = lock(&self.0.shared.state);
+        let out = s.open_to_mark(Instant::now());
+        self.0.post(out);
     }
 
     fn refresh(&self) {
-        if let Ok(mut s) = self.0.shared.state.lock() {
-            s.refresh(Instant::now());
-        }
+        let mut s = lock(&self.0.shared.state);
+        s.refresh(Instant::now());
     }
 
     fn set_mark_key(&self, hotkey: Hotkey, on: bool) {
-        if let Ok(mut m) = self.0.shared.marks.lock() {
-            if on {
-                m.insert(hotkey);
-            } else {
-                m.remove(&hotkey);
-            }
+        let mut m = lock(&self.0.shared.marks);
+        if on {
+            m.insert(hotkey);
+        } else {
+            m.remove(&hotkey);
         }
     }
 
     fn set_switch_keys(&self, hotkeys: &[Hotkey]) {
-        if let Ok(mut s) = self.0.shared.switches.lock() {
-            s.clear();
-            s.extend(hotkeys.iter().copied());
-        }
+        let mut s = lock(&self.0.shared.switches);
+        s.clear();
+        s.extend(hotkeys.iter().copied());
+    }
+
+    fn gate(&self) -> Arc<SluiceGate> {
+        Arc::clone(&self.0.shared.gate)
     }
 
     fn set_own_sources(&self, names: &[String]) {
-        if let Ok(mut own) = self.0.own_sources.lock() {
-            own.clear();
-            own.extend(names.iter().cloned());
-        }
+        let mut own = lock(&self.0.own_sources);
+        own.clear();
+        own.extend(names.iter().cloned());
     }
 }
 
@@ -292,9 +294,16 @@ fn key(code: u16, value: i32) -> InputEvent {
 ///
 /// `forwarded` says which modifiers each clone holds down now; `live` names
 /// the keyboards that have a clone. A key whose keyboard went away goes
-/// through the first live one instead (with the same pairs of press and
-/// release, so nothing stays down there); with none, it is gone with its
-/// keyboard.
+/// through the first live one instead, as a whole press (its key-down with
+/// its key-up right behind it), since the key-up its keyboard would have
+/// sent never comes, and its own key-up is left out there; with no clone
+/// left, it is gone with its keyboard. Either way nothing stays down.
+///
+/// Alt and Super are never seen alone: a key that goes out without them
+/// while they are held lifts them for the moment, and the mask key
+/// ([`MASK_KEY`]) goes down and up before each is lifted and after each is
+/// put back, so the desktop sees a combination (which does nothing) rather
+/// than a tap (the menu bar, the overview).
 pub(crate) fn held_frames(
     replays: Vec<Replay<HeldKey>>,
     forwarded: &HashMap<PathBuf, Modifiers>,
@@ -304,13 +313,18 @@ pub(crate) fn held_frames(
     let now: Modifiers = forwarded
         .values()
         .fold(Modifiers::empty(), |all, m| all | *m);
+    let mask = |frames: &mut Vec<(PathBuf, InputEvent)>, on: &PathBuf| {
+        frames.push((on.clone(), key(MASK_KEY, KEY_PRESSED)));
+        frames.push((on.clone(), key(MASK_KEY, KEY_RELEASED)));
+    };
     for replay in replays {
         let (held, part) = match replay {
             Replay::Down(h) => (h, KEY_PRESSED),
             Replay::RepeatAsPress(h) => (h, 2),
             Replay::Up(h) => (h, KEY_RELEASED),
         };
-        let target = if live.contains(&held.device) {
+        let own = live.contains(&held.device);
+        let target = if own {
             held.device.clone()
         } else if let Some(first) = live.first() {
             first.clone()
@@ -318,16 +332,18 @@ pub(crate) fn held_frames(
             continue;
         };
         if part == KEY_RELEASED {
-            frames.push((target, key(held.code, KEY_RELEASED)));
+            if own {
+                frames.push((target, key(held.code, KEY_RELEASED)));
+            }
             continue;
         }
-        if part == 2 {
+        if part == 2 && own {
             frames.push((target.clone(), key(held.code, KEY_RELEASED)));
         }
         let to_press = held.modifiers - now;
         let to_lift = now - held.modifiers;
         // Up for the moment, each on the clones that hold it.
-        let mut lifted: Vec<(PathBuf, u16)> = Vec::new();
+        let mut lifted: Vec<(PathBuf, u16, bool)> = Vec::new();
         for (bit, code) in MODIFIER_CODES {
             if !to_lift.contains(bit) {
                 continue;
@@ -338,9 +354,13 @@ pub(crate) fn held_frames(
                 .map(|(p, _)| p)
                 .collect();
             holders.sort();
+            let tappable = TAPPABLE.contains(bit);
             for holder in holders {
+                if tappable {
+                    mask(&mut frames, holder);
+                }
                 frames.push((holder.clone(), key(code, KEY_RELEASED)));
-                lifted.push((holder.clone(), code));
+                lifted.push((holder.clone(), code, tappable));
             }
         }
         let pressed: Vec<u16> = MODIFIER_CODES
@@ -352,11 +372,17 @@ pub(crate) fn held_frames(
             frames.push((target.clone(), key(*code, KEY_PRESSED)));
         }
         frames.push((target.clone(), key(held.code, KEY_PRESSED)));
+        if !own {
+            frames.push((target.clone(), key(held.code, KEY_RELEASED)));
+        }
         for code in pressed.iter().rev() {
             frames.push((target.clone(), key(*code, KEY_RELEASED)));
         }
-        for (holder, code) in lifted.into_iter().rev() {
-            frames.push((holder, key(code, KEY_PRESSED)));
+        for (holder, code, tappable) in lifted.into_iter().rev() {
+            frames.push((holder.clone(), key(code, KEY_PRESSED)));
+            if tappable {
+                mask(&mut frames, &holder);
+            }
         }
     }
     frames

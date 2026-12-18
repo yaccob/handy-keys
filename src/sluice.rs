@@ -436,10 +436,25 @@ impl<E> Sluice<E> {
         self.held_presses.contains(&key_id)
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
     /// Whether the sluice holds fresh presses now (closed, or draining).
     pub(crate) fn is_holding(&self) -> bool {
         !matches!(self.gate, Gate::Open)
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// A fresh press of `key_id` goes on at once although the sluice holds
+    /// (the caller's gate is shut): its repeats and key-up go with it.
+    pub(crate) fn let_press_pass(&mut self, key_id: u32) {
+        self.held_presses.remove(&key_id);
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// Everything held, in order, to go out now, ahead of the event at hand;
+    /// the sluice stays as it is (closed stays closed), and the presses it
+    /// held count as gone out, so their repeats and key-ups pass.
+    pub(crate) fn flush(&mut self) -> Vec<Replay<E>> {
+        self.take_all()
     }
 
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]

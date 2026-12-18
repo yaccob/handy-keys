@@ -72,7 +72,7 @@ use crate::tap_through::{
 use crate::types::{Key, KeyEvent, Modifiers};
 
 use super::keycode::{key_code_to_key, key_code_to_modifier};
-use super::sluice::{held_frames, kind_of, HeldKey, LinuxSluice, LinuxSluiceControl};
+use super::sluice::{held_frames, kind_of, lock, HeldKey, LinuxSluice, LinuxSluiceControl};
 
 const DEV_INPUT: &str = "/dev/input";
 
@@ -152,8 +152,8 @@ struct LinuxState {
     /// went out through it: what the desktop sees, for the held keys that
     /// go out later with the modifiers of their press.
     forwarded: HashMap<PathBuf, Modifiers>,
-    /// Each keyboard's number for the sluice's key ids.
-    #[allow(dead_code)]
+    /// A number per keyboard, for the sluice's keys: a key is its keyboard's
+    /// number and its code, so two keyboards' presses of one key stay apart.
     device_ids: HashMap<PathBuf, u32>,
 }
 
@@ -573,7 +573,11 @@ fn grab_with_output(dev: &mut RawDevice) -> io::Result<(VirtualDevice, Vec<PathB
         // compositors follows the real hardware.
         .input_id(dev.input_id());
     if let Some(keys) = dev.supported_keys() {
-        builder = builder.with_keys(keys)?;
+        // With the mask key the sluice puts beside Alt and Super (see
+        // `super::sluice::MASK_KEY`): a clone drops a key it wasn't made with.
+        let mut keys: evdev::AttributeSet<KeyCode> = keys.iter().collect();
+        keys.insert(KeyCode::new(super::sluice::MASK_KEY));
+        builder = builder.with_keys(&keys)?;
     }
     if let Some(misc) = dev.misc_properties() {
         // MSC_SCAN accompanies key events on most keyboards; declare it so
@@ -832,39 +836,58 @@ fn run_loop(
     if let Some(sluice) = state.sluice.clone() {
         let mut out: Vec<Replay<HeldKey>> =
             sluice.take_outbox().into_iter().map(|n| n.replay).collect();
-        if let Ok(mut s) = sluice.shared.state.lock() {
-            out.extend(s.forget());
-        }
+        out.extend(lock(&sluice.shared.state).forget());
         send_held(&mut devices, &state.forwarded, out);
     }
 }
 
 /// Send what the manager let out of the sluice, and what its hold time let
-/// out, through the clones.
+/// out, through the clones; only once they are out does the draining end
+/// (and what was typed meanwhile follow), so a caller that sees the sluice
+/// open knows the kernel has every key it held.
 fn pump_sluice(devices: &mut [OpenDevice], state: &mut LinuxState, now: Instant) {
     let Some(sluice) = state.sluice.clone() else {
         return;
     };
-    let out = sluice_due(&sluice, now);
+    let (out, last) = take_due(&sluice, now);
     send_held(devices, &state.forwarded, out);
+    if let Some(seq) = last {
+        let behind = lock(&sluice.shared.state).on_replayed(seq);
+        send_held(devices, &state.forwarded, behind);
+    }
+}
+
+/// What the manager let out and what the hold time lets out, in order, with
+/// the number of the last one that ends a draining.
+fn take_due(sluice: &LinuxSluice, now: Instant) -> (Vec<Replay<HeldKey>>, Option<u32>) {
+    let mut numbered = sluice.take_outbox();
+    {
+        let mut s = lock(&sluice.shared.state);
+        if s.next_deadline().is_some_and(|due| due <= now) {
+            numbered.extend(s.tick(now));
+        }
+    }
+    let last = numbered.iter().rev().find(|n| n.seq != 0).map(|n| n.seq);
+    (numbered.into_iter().map(|n| n.replay).collect(), last)
 }
 
 /// What goes out of the sluice now, in order: what the manager let out,
 /// what its hold time lets out, and, once those are sent (this thread sends
 /// them right away, so the draining ends here), what was typed meanwhile.
 fn sluice_due(sluice: &LinuxSluice, now: Instant) -> Vec<Replay<HeldKey>> {
-    let mut numbered = sluice.take_outbox();
-    let Ok(mut s) = sluice.shared.state.lock() else {
-        return numbered.into_iter().map(|n| n.replay).collect();
-    };
-    if s.next_deadline().is_some_and(|due| due <= now) {
-        numbered.extend(s.tick(now));
-    }
-    let last = numbered.iter().rev().find(|n| n.seq != 0).map(|n| n.seq);
-    let mut out: Vec<Replay<HeldKey>> = numbered.into_iter().map(|n| n.replay).collect();
+    let (mut out, last) = take_due(sluice, now);
     if let Some(seq) = last {
-        out.extend(s.on_replayed(seq));
+        out.extend(lock(&sluice.shared.state).on_replayed(seq));
     }
+    out
+}
+
+/// Everything the sluice has, in order, to go out now: what is due
+/// ([`sluice_due`]) and then what it holds; the sluice stays as closed as it
+/// was, and the presses it let out are no longer its own.
+fn flush_held(sluice: &LinuxSluice, now: Instant) -> Vec<Replay<HeldKey>> {
+    let mut out = sluice_due(sluice, now);
+    out.extend(lock(&sluice.shared.state).flush());
     out
 }
 
@@ -1039,11 +1062,19 @@ fn judge(
     resyncing: bool,
 ) -> Judged {
     // During a resync the event is unreliable for state tracking (and for
-    // a block decision), but the user really typed it: forward it.
+    // a block decision), but the user really typed it: forward it. The
+    // sluice can't tell either which of its presses ended meanwhile, so
+    // what it holds goes out first, every press with what is held of it:
+    // a key-up that passes now finds its key-down out, and nothing
+    // typed in the resync overtakes what was typed before.
     if resyncing {
         return Judged {
             verdict: KeyVerdict::default(),
-            release: Vec::new(),
+            release: state
+                .sluice
+                .as_ref()
+                .map(|sluice| flush_held(sluice, Instant::now()))
+                .unwrap_or_default(),
             passes: true,
         };
     }
@@ -1079,17 +1110,20 @@ struct SluiceStep {
 /// a hotkey took it). A blocked key-down may set the mark (an end key) or
 /// close the sluice (a trigger); a click lets out what is held by its
 /// policy; a key of a grabbed keyboard that isn't the caller's own is held
-/// while the sluice is closed; a modifier always passes, but a switch of
-/// modifiers only ("Super") lets out what is held first.
+/// while the sluice is closed and its gate open ([`crate::SluiceGate`], for
+/// [`crate::sluice::LINUX_WINDOW`]: the caller knows no password field has
+/// the focus); a modifier always passes, but a switch of modifiers only
+/// ("Super") lets out what is held first. A key is its keyboard's number
+/// and its code, so two keyboards' presses of one key stay apart.
 fn sluice_step(
-    state: &LinuxState,
+    state: &mut LinuxState,
     device: Source<'_>,
     code: KeyCode,
     value: i32,
     blocked: bool,
 ) -> SluiceStep {
     let mut step = SluiceStep::default();
-    let Some(sluice) = &state.sluice else {
+    let Some(sluice) = state.sluice.clone() else {
         return step;
     };
     let modifiers = state.listener.current_modifiers;
@@ -1099,14 +1133,10 @@ fn sluice_step(
     if blocked {
         if value == KEY_PRESSED && modifier.is_none() {
             if sluice.shared.is_mark(modifiers, key) {
-                if let Ok(mut s) = sluice.shared.state.lock() {
-                    s.mark();
-                }
+                lock(&sluice.shared.state).mark();
             }
             if sluice.shared.is_trigger(modifiers, key) {
-                if let Ok(mut s) = sluice.shared.state.lock() {
-                    s.close(now);
-                }
+                lock(&sluice.shared.state).close(now);
             }
         }
         return step;
@@ -1116,9 +1146,7 @@ fn sluice_step(
         Some(Key::MouseLeft | Key::MouseRight | Key::MouseMiddle | Key::MouseX1 | Key::MouseX2)
     ) {
         if value == KEY_PRESSED {
-            if let Ok(mut s) = sluice.shared.state.lock() {
-                step.release = s.on_click();
-            }
+            step.release = lock(&sluice.shared.state).on_click();
         }
         return step;
     }
@@ -1131,9 +1159,13 @@ fn sluice_step(
         KEY_RELEASED => PressPart::Up,
         _ => return step,
     };
-    let Ok(mut s) = sluice.shared.state.lock() else {
-        return step;
-    };
+    let next_id = state.device_ids.len() as u32 + 1;
+    let device_id = *state
+        .device_ids
+        .entry(device.path.to_path_buf())
+        .or_insert(next_id);
+    let key_id = (device_id << 16) | u32::from(code.0);
+    let mut s = lock(&sluice.shared.state);
     if !s.config().hold_own_events && sluice.is_own_source(device.name) {
         return step;
     }
@@ -1145,7 +1177,7 @@ fn sluice_step(
             && sluice.is_modifier_switch(modifiers)
         {
             step.release = s
-                .on_key(u32::from(code.0), part, KeyKind::Switch, now, || HeldKey {
+                .on_key(key_id, part, KeyKind::Switch, now, || HeldKey {
                     device: device.path.to_path_buf(),
                     code: code.0,
                     modifiers: Modifiers::empty(),
@@ -1155,15 +1187,29 @@ fn sluice_step(
         return step;
     }
     let kind = if part == PressPart::Down {
-        kind_of(sluice, modifiers, key)
+        kind_of(&sluice, modifiers, key)
     } else {
         KeyKind::Plain
     };
+    // A fresh press the caller doesn't allow to hold goes on at once; what
+    // is held stays (it was typed where holding was allowed), and a switch
+    // or the release key still does what it does.
+    if part == PressPart::Down
+        && matches!(kind, KeyKind::Plain | KeyKind::Command)
+        && s.is_holding()
+        && !sluice
+            .shared
+            .gate
+            .allows(Some(crate::sluice::LINUX_WINDOW), now)
+    {
+        s.let_press_pass(key_id);
+        return step;
+    }
     let seen = state
         .forwarded
         .values()
         .fold(Modifiers::empty(), |all, m| all | *m);
-    let out = s.on_key(u32::from(code.0), part, kind, now, || HeldKey {
+    let out = s.on_key(key_id, part, kind, now, || HeldKey {
         device: device.path.to_path_buf(),
         code: code.0,
         modifiers: seen,
