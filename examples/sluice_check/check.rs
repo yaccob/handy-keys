@@ -279,7 +279,7 @@ fn gap_round(m: &HotkeyManager, mode: Mode, gap_ms: u64, out: &mut impl Write, r
     .unwrap();
 }
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = std::env::args().collect();
     let path = args
         .get(1)
