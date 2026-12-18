@@ -64,7 +64,7 @@ use evdev::{
 use crate::error::{Error, Result};
 use crate::platform::state::{release_events, reports_click, stale_modifiers, RECONCILABLE};
 use crate::platform::state::{BlockingHotkeys, ListenerState, ReportedDown};
-use crate::sluice::{KeyKind, Replay, SluiceControl, SluiceState, Verdict};
+use crate::sluice::{GateVerdict, KeyKind, Replay, SluiceControl, SluiceState, Verdict};
 use crate::tap_through::{
     self, Current, Flushed, KeyRepeat, PressPart, TapConfig, TapPhase, TapReporter, TapShared,
     TapThroughHotkeys,
@@ -892,9 +892,17 @@ fn flush_held(sluice: &LinuxSluice, now: Instant) -> Vec<Replay<HeldKey>> {
 }
 
 /// A keyboard went away (unplugged, gone at a suspend): its clone goes with
-/// it, and so does what its clone held down.
+/// it, and so does what its clone held down. A press of it the sluice holds
+/// gets its key-up now, which never comes from it: a keyboard that comes
+/// back at the same node gets the whole press, one that doesn't comes back
+/// gets it as a whole press elsewhere ([`held_frames`]), and what the new
+/// keyboard sends of that key is its own.
 fn forget_device(state: &mut LinuxState, path: &Path) {
     state.forwarded.remove(path);
+    let (Some(sluice), Some(&id)) = (&state.sluice, state.device_ids.get(path)) else {
+        return;
+    };
+    lock(&sluice.shared.state).end_held_presses_where(|key| key >> 16 == id, |down| down.clone());
 }
 
 /// Send held keys on through the clones (see [`held_frames`]).
@@ -1200,16 +1208,31 @@ fn sluice_step(
     // A fresh press the caller doesn't allow to hold goes on at once; what
     // is held stays (it was typed where holding was allowed), and a switch
     // or the release key still does what it does.
+    // A gate that only ran out (the caller's look came late, nothing said
+    // the focus moved) lets out what is held first, so the press never
+    // overtakes what was typed before it.
     if part == PressPart::Down
         && matches!(kind, KeyKind::Plain | KeyKind::Command)
         && s.is_holding()
-        && !sluice
+    {
+        match sluice
             .shared
             .gate
-            .allows(Some(crate::sluice::LINUX_WINDOW), now)
-    {
-        s.let_press_pass(key_id);
-        return step;
+            .verdict(Some(crate::sluice::LINUX_WINDOW), now)
+        {
+            GateVerdict::Hold => {}
+            GateVerdict::Pass => {
+                s.let_press_pass(key_id);
+                return step;
+            }
+            GateVerdict::LetOutFirst if matches!(s.state(), SluiceState::Closed { .. }) => {
+                step.release = s.flush();
+                s.let_press_pass(key_id);
+                return step;
+            }
+            // While the sluice drains, nothing overtakes its replay.
+            GateVerdict::LetOutFirst => {}
+        }
     }
     let seen = state
         .forwarded

@@ -139,7 +139,15 @@ pub(crate) trait SluiceControl: Send + Sync {
 /// protects secure fields itself.
 #[derive(Debug, Default)]
 pub struct SluiceGate {
-    open: Mutex<Option<(isize, Instant)>>,
+    open: Mutex<GateOpen>,
+}
+
+/// A gate's state: the window it is open for and until when (`None`:
+/// shut), and how often it was shut or let run out ([`SluiceGate::ticket`]).
+#[derive(Debug, Default)]
+struct GateOpen {
+    open: Option<(isize, Instant)>,
+    closings: u64,
 }
 
 /// The window a Linux caller opens the gate for: the listener under the grab
@@ -148,57 +156,79 @@ pub struct SluiceGate {
 pub const LINUX_WINDOW: isize = 0;
 
 impl SluiceGate {
+    fn state(&self) -> std::sync::MutexGuard<'_, GateOpen> {
+        self.open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Allow holding for keys typed while `window` is in front, until
     /// `until`.
     pub fn allow_until(&self, window: isize, until: Instant) {
-        if let Ok(mut open) = self.open.lock() {
-            *open = Some((window, until));
-        }
-    }
-
-    /// Hold nothing new from now on.
-    pub fn shut(&self) {
-        if let Ok(mut open) = self.open.lock() {
-            *open = None;
-        }
+        self.state().open = Some((window, until));
     }
 
     /// Where a look begins: [`SluiceGate::allow_since`] with it opens the
     /// gate only where nothing shut it or let it run out since.
     pub fn ticket(&self) -> u64 {
-        0
+        self.state().closings
     }
 
     /// [`SluiceGate::allow_until`] for a look that began at `ticket`;
     /// whether it opened.
-    pub fn allow_since(&self, _ticket: u64, window: isize, until: Instant) -> bool {
-        self.allow_until(window, until);
+    pub fn allow_since(&self, ticket: u64, window: isize, until: Instant) -> bool {
+        let mut state = self.state();
+        if state.closings != ticket {
+            return false;
+        }
+        state.open = Some((window, until));
         true
+    }
+
+    /// Hold nothing new from now on, for a known reason (a password field,
+    /// the focus moved): a fresh press goes on at once and what is held
+    /// keeps waiting ([`GateVerdict::Pass`]).
+    pub fn shut(&self) {
+        let mut state = self.state();
+        state.open = None;
+        state.closings += 1;
     }
 
     /// The gate runs out now for the window it is open for: a fresh press
     /// there lets out what is held first ([`GateVerdict::LetOutFirst`]).
-    pub fn expire(&self) {}
+    pub fn expire(&self) {
+        let mut state = self.state();
+        if let Some((_, until)) = &mut state.open {
+            *until = Instant::now().min(*until);
+        }
+        state.closings += 1;
+    }
 
     /// What becomes of a fresh press typed while `front` is in front at
-    /// `now`.
+    /// `now`: held while the gate is open for it; once it ran out for that
+    /// window without a word why (a look that came late), what is held goes
+    /// out first, then the press; shut, or another window, it goes on at
+    /// once. In doubt (no window), it goes on.
     pub fn verdict(&self, front: Option<isize>, now: Instant) -> GateVerdict {
-        if self.allows(front, now) {
-            GateVerdict::Hold
-        } else {
-            GateVerdict::Pass
+        let Some(front) = front else {
+            return GateVerdict::Pass;
+        };
+        match self.state().open {
+            Some((window, until)) if window == front => {
+                if now < until {
+                    GateVerdict::Hold
+                } else {
+                    GateVerdict::LetOutFirst
+                }
+            }
+            _ => GateVerdict::Pass,
         }
     }
 
     /// Whether a fresh press typed while `front` is in front may be held at
-    /// `now`. In doubt (no window, a poisoned lock), no.
+    /// `now`. In doubt (no window), no.
     pub fn allows(&self, front: Option<isize>, now: Instant) -> bool {
-        let Some(front) = front else {
-            return false;
-        };
-        self.open
-            .lock()
-            .is_ok_and(|open| open.is_some_and(|(window, until)| window == front && now < until))
+        self.verdict(front, now) == GateVerdict::Hold
     }
 }
 
@@ -520,7 +550,26 @@ impl<E> Sluice<E> {
     /// made from its key-down by `up_of`, so it never comes out down
     /// without it. What is heard of those keys later passes.
     pub(crate) fn end_held_presses(&mut self, up_of: impl Fn(&E) -> E) {
-        let mut ended: Vec<u32> = self.held_presses.drain().collect();
+        self.end_held_presses_where(|_| true, up_of);
+    }
+
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+    /// [`Sluice::end_held_presses`] for the keys `which` names only (Linux:
+    /// the keys of a keyboard that went away).
+    pub(crate) fn end_held_presses_where(
+        &mut self,
+        which: impl Fn(u32) -> bool,
+        up_of: impl Fn(&E) -> E,
+    ) {
+        let mut ended: Vec<u32> = self
+            .held_presses
+            .iter()
+            .copied()
+            .filter(|key| which(*key))
+            .collect();
+        for key in &ended {
+            self.held_presses.remove(key);
+        }
         ended.sort_unstable();
         for key in ended {
             let down = self
