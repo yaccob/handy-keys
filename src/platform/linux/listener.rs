@@ -42,7 +42,7 @@
 //! the device fds releases every grab, and dropping the uinput clones
 //! destroys them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::io;
@@ -64,6 +64,7 @@ use evdev::{
 use crate::error::{Error, Result};
 use crate::platform::state::{release_events, reports_click, stale_modifiers, RECONCILABLE};
 use crate::platform::state::{BlockingHotkeys, ListenerState, ReportedDown};
+use crate::sluice::{KeyKind, Replay, SluiceControl, SluiceState, Verdict};
 use crate::tap_through::{
     self, Current, Flushed, KeyRepeat, PressPart, TapConfig, TapPhase, TapReporter, TapShared,
     TapThroughHotkeys,
@@ -71,6 +72,7 @@ use crate::tap_through::{
 use crate::types::{Key, KeyEvent, Modifiers};
 
 use super::keycode::{key_code_to_key, key_code_to_modifier};
+use super::sluice::{held_frames, kind_of, HeldKey, LinuxSluice, LinuxSluiceControl};
 
 const DEV_INPUT: &str = "/dev/input";
 
@@ -144,6 +146,12 @@ struct LinuxState {
     /// is reported up at the next reconciliation, since the manager ends a
     /// hotkey only when its main key goes up.
     reported: ReportedDown<u16>,
+    /// The sluice, when the listener grabs (see [`super::sluice`]).
+    sluice: Option<Arc<LinuxSluice>>,
+    /// The modifiers each grabbed keyboard's clone holds down now, as they
+    /// went out through it: what the desktop sees, for the held keys that
+    /// go out later with the modifiers of their press.
+    forwarded: HashMap<PathBuf, Modifiers>,
 }
 
 /// The listener's part of tap-through hotkeys. A held-back event is kept as
@@ -197,6 +205,9 @@ impl LinuxTap {
 struct OpenDevice {
     path: PathBuf,
     dev: RawDevice,
+    /// The device's name, by which the caller's own keyboards (dotool's,
+    /// ydotool's) are told apart for the sluice.
+    name: String,
     /// The kernel reported SYN_DROPPED: events were lost. Per the evdev
     /// protocol, everything up to and including the next SYN_REPORT is
     /// unreliable for state tracking; modifier state is then reconciled
@@ -227,6 +238,8 @@ pub(crate) struct LinuxListenerState {
     pub thread_handle: Option<JoinHandle<()>>,
     pub running: Arc<AtomicBool>,
     pub blocking_hotkeys: Option<BlockingHotkeys>,
+    /// The sluice, when the listener grabs.
+    pub sluice: Option<Arc<dyn SluiceControl>>,
 }
 
 /// Spawn an evdev keyboard listener for Linux
@@ -276,6 +289,22 @@ pub(crate) fn spawn(
         }
     });
 
+    // The sluice needs the grab too: it holds what the clones don't send.
+    let sluice = if grab.is_some() {
+        match LinuxSluice::new() {
+            Ok(sluice) => Some(sluice),
+            Err(e) => {
+                eprintln!("handy-keys: no sluice ({e}): keys typed are never held");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let control = sluice
+        .as_ref()
+        .map(|s| Arc::new(LinuxSluiceControl(Arc::clone(s))) as Arc<dyn SluiceControl>);
+
     let (tx, rx) = mpsc::channel();
     let mut state = LinuxState {
         listener: ListenerState::new(tx, blocking_hotkeys.clone()),
@@ -284,6 +313,8 @@ pub(crate) fn spawn(
         tap,
         cross_replay: Vec::new(),
         reported: ReportedDown::default(),
+        sluice,
+        forwarded: HashMap::new(),
     };
     // Adopt modifiers physically held right now (e.g. the listener was
     // started from a hotkey press) so they ride along on the next event.
@@ -298,6 +329,7 @@ pub(crate) fn spawn(
         thread_handle: Some(handle),
         running,
         blocking_hotkeys,
+        sluice: control,
     })
 }
 
@@ -380,9 +412,11 @@ fn open_device(path: &Path, grab: &mut Option<GrabConfig>) -> io::Result<Option<
     // without ever sleeping inside a read.
     set_nonblocking(dev.as_raw_fd())?;
 
+    let name = dev.name().unwrap_or_default().to_string();
     let mut device = OpenDevice {
         path: path.to_path_buf(),
         dev,
+        name,
         resyncing: false,
         output: None,
         output_nodes: Vec::new(),
@@ -688,6 +722,14 @@ fn run_loop(
                 revents: 0,
             });
         }
+        // Last: what the manager let out of the sluice.
+        if let Some(sluice) = &state.sluice {
+            pollfds.push(libc::pollfd {
+                fd: sluice.wake_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
 
         let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as _, POLL_TIMEOUT_MS) };
         if rc < 0 {
@@ -711,13 +753,14 @@ fn run_loop(
             }
         }
         if rc == 0 {
+            pump_sluice(&mut devices, &mut state, Instant::now());
             continue;
         }
 
         let mut needs_reconcile = false;
         let mut dead = Vec::new();
         // pollfds[1 + i] corresponds to devices[i].
-        for (i, pollfd) in pollfds[1..].iter().enumerate() {
+        for (i, pollfd) in pollfds[1..=devices.len()].iter().enumerate() {
             if pollfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                 dead.push(i);
                 continue;
@@ -725,7 +768,7 @@ fn run_loop(
             if pollfd.revents & libc::POLLIN == 0 {
                 continue;
             }
-            match drain_device(&mut devices[i], &mut grab, &mut state) {
+            match drain_device(&mut devices, i, &mut grab, &mut state) {
                 Ok(reconcile) => needs_reconcile |= reconcile,
                 Err(_) => dead.push(i), // ENODEV: device unplugged
             }
@@ -740,6 +783,7 @@ fn run_loop(
         if !dead.is_empty() {
             for i in dead.into_iter().rev() {
                 let device = devices.remove(i);
+                state.forwarded.remove(&device.path);
                 // Dropping the device destroys its clone; unregister the
                 // clone's node paths so real hardware reusing them later
                 // is not mistaken for our own output.
@@ -769,92 +813,161 @@ fn run_loop(
                 held.as_ref()
                     .is_none_or(|keys| keys.contains(KeyCode::new(code)))
             });
+            // A modifier the kernel no longer holds isn't held on its clone.
+            for device in &devices {
+                if let Some(mods) = state.forwarded.get_mut(&device.path) {
+                    *mods &= physical_modifiers(std::slice::from_ref(device));
+                }
+            }
+        }
+
+        pump_sluice(&mut devices, &mut state, Instant::now());
+    }
+
+    // Leaving: whatever the sluice holds goes out before the grabs go.
+    if let Some(sluice) = state.sluice.clone() {
+        let mut out: Vec<Replay<HeldKey>> =
+            sluice.take_outbox().into_iter().map(|n| n.replay).collect();
+        if let Ok(mut s) = sluice.shared.state.lock() {
+            out.extend(s.forget());
+        }
+        send_held(&mut devices, &state.forwarded, out);
+    }
+}
+
+/// Send what the manager let out of the sluice, and what its hold time let
+/// out, through the clones.
+fn pump_sluice(devices: &mut [OpenDevice], state: &mut LinuxState, now: Instant) {
+    let Some(sluice) = state.sluice.clone() else {
+        return;
+    };
+    let out = sluice_due(&sluice, now);
+    send_held(devices, &state.forwarded, out);
+}
+
+/// What goes out of the sluice now, in order: what the manager let out,
+/// what its hold time lets out, and, once those are sent (this thread sends
+/// them right away, so the draining ends here), what was typed meanwhile.
+fn sluice_due(sluice: &LinuxSluice, now: Instant) -> Vec<Replay<HeldKey>> {
+    let mut numbered = sluice.take_outbox();
+    let Ok(mut s) = sluice.shared.state.lock() else {
+        return numbered.into_iter().map(|n| n.replay).collect();
+    };
+    if s.next_deadline().is_some_and(|due| due <= now) {
+        numbered.extend(s.tick(now));
+    }
+    let last = numbered.iter().rev().find(|n| n.seq != 0).map(|n| n.seq);
+    let mut out: Vec<Replay<HeldKey>> = numbered.into_iter().map(|n| n.replay).collect();
+    if let Some(seq) = last {
+        out.extend(s.on_replayed(seq));
+    }
+    out
+}
+
+/// Send held keys on through the clones (see [`held_frames`]).
+fn send_held(
+    devices: &mut [OpenDevice],
+    forwarded: &HashMap<PathBuf, Modifiers>,
+    replays: Vec<Replay<HeldKey>>,
+) {
+    if replays.is_empty() {
+        return;
+    }
+    let live: Vec<PathBuf> = devices
+        .iter()
+        .filter(|d| d.output.is_some())
+        .map(|d| d.path.clone())
+        .collect();
+    for (path, event) in held_frames(replays, forwarded, &live) {
+        if let Some(device) = devices.iter_mut().find(|d| d.path == path) {
+            emit_frames(&mut device.output, &device.path, &[event]);
         }
     }
 }
 
-/// Drain everything currently readable from one device, forwarding
-/// non-blocked events to its uinput clone if grabbed. Completes a deferred
-/// grab once the device goes quiet. Returns whether modifier
-/// reconciliation is needed (a SYN_DROPPED resync completed).
+/// Drain everything currently readable from one device (`devices[i]`),
+/// forwarding non-blocked events to its uinput clone if grabbed, and holding
+/// what the sluice holds. Completes a deferred grab once the device goes
+/// quiet. Returns whether modifier reconciliation is needed (a SYN_DROPPED
+/// resync completed).
 fn drain_device(
-    device: &mut OpenDevice,
+    devices: &mut [OpenDevice],
+    i: usize,
     grab: &mut Option<GrabConfig>,
     state: &mut LinuxState,
 ) -> io::Result<bool> {
     let mut needs_reconcile = false;
     let mut saw_release = false;
     loop {
-        match device.dev.fetch_events() {
-            Ok(events) => {
-                for event in events {
-                    match event.destructure() {
-                        EventSummary::Synchronization(_, SynchronizationCode::SYN_DROPPED, _) => {
-                            device.resyncing = true;
-                        }
-                        EventSummary::Synchronization(_, SynchronizationCode::SYN_REPORT, _) => {
-                            if device.resyncing {
-                                device.resyncing = false;
-                                needs_reconcile = true;
-                            }
-                            // Forward the completed batch as one unit; emit()
-                            // appends the SYN_REPORT itself.
-                            if let Some(output) = &mut device.output {
-                                if !device.pending.is_empty() {
-                                    if let Err(e) = output.emit(&device.pending) {
-                                        eprintln!(
-                                            "handy-keys: failed to re-inject events for {}: {e}",
-                                            device.path.display()
-                                        );
-                                    }
-                                    device.pending.clear();
-                                }
-                            }
-                        }
-                        EventSummary::Key(_, code, value) => {
-                            saw_release |= value == KEY_RELEASED;
-                            // During a resync the event is unreliable for
-                            // state tracking (and for a block decision), but
-                            // the user really typed it: forward it.
-                            let verdict = if device.resyncing {
-                                KeyVerdict::default()
-                            } else {
-                                let ts = event
-                                    .timestamp()
-                                    .duration_since(UNIX_EPOCH)
-                                    .unwrap_or_default();
-                                process_key_at(state, code, value, ts, &device.path)
-                            };
-                            if let Some((path, events)) = verdict.replay {
-                                if path == device.path {
-                                    emit_frames(&mut device.output, &device.path, &events);
-                                } else {
-                                    state.cross_replay.push((path, events));
-                                }
-                            }
-                            if !verdict.block && device.output.is_some() {
-                                device.pending.push(event);
-                            }
-                        }
-                        // MSC_SCAN and friends: forward within the batch.
-                        _ => {
-                            if device.output.is_some() {
-                                device.pending.push(event);
-                            }
-                        }
-                    }
-                }
-            }
+        let batch: Vec<InputEvent> = match devices[i].dev.fetch_events() {
+            Ok(events) => events.collect(),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
             // A signal during the read syscall is not device death; retry.
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
+        };
+        for event in batch {
+            let device = &mut devices[i];
+            match event.destructure() {
+                EventSummary::Synchronization(_, SynchronizationCode::SYN_DROPPED, _) => {
+                    device.resyncing = true;
+                }
+                EventSummary::Synchronization(_, SynchronizationCode::SYN_REPORT, _) => {
+                    if device.resyncing {
+                        device.resyncing = false;
+                        needs_reconcile = true;
+                    }
+                    // Forward the completed batch as one unit; emit()
+                    // appends the SYN_REPORT itself.
+                    flush_pending(device);
+                }
+                EventSummary::Key(_, code, value) => {
+                    saw_release |= value == KEY_RELEASED;
+                    let resyncing = device.resyncing;
+                    let ts = event
+                        .timestamp()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default();
+                    let source = Source {
+                        path: &device.path,
+                        name: &device.name,
+                        grabbed: device.output.is_some(),
+                    };
+                    let judged = judge(state, source, code, value, ts, resyncing);
+                    if let Some((to, events)) = judged.verdict.replay {
+                        let device = &mut devices[i];
+                        if to == device.path {
+                            emit_frames(&mut device.output, &device.path, &events);
+                        } else {
+                            state.cross_replay.push((to, events));
+                        }
+                    }
+                    if !judged.release.is_empty() {
+                        // What the sluice lets out goes ahead of this
+                        // event, and of what its batch holds so far.
+                        flush_pending(&mut devices[i]);
+                        send_held(devices, &state.forwarded, judged.release);
+                    }
+                    let device = &mut devices[i];
+                    if judged.passes && device.output.is_some() {
+                        note_forwarded(&mut state.forwarded, &device.path, code, value);
+                        device.pending.push(event);
+                    }
+                }
+                // MSC_SCAN and friends: forward within the batch.
+                _ => {
+                    if device.output.is_some() {
+                        device.pending.push(event);
+                    }
+                }
+            }
         }
     }
 
     // Deferred grab: the device was opened while keys were held (see
     // `pending_grab`); if a release just came in and the device is quiet
     // now, finish the grab.
+    let device = &mut devices[i];
     if device.pending_grab && saw_release {
         if let Some(cfg) = grab {
             if !keys_held(&device.dev) {
@@ -863,6 +976,197 @@ fn drain_device(
         }
     }
     Ok(needs_reconcile)
+}
+
+/// Send what a grabbed device's batch holds so far through its clone.
+fn flush_pending(device: &mut OpenDevice) {
+    if let Some(output) = &mut device.output {
+        if !device.pending.is_empty() {
+            if let Err(e) = output.emit(&device.pending) {
+                eprintln!(
+                    "handy-keys: failed to re-inject events for {}: {e}",
+                    device.path.display()
+                );
+            }
+            device.pending.clear();
+        }
+    }
+}
+
+/// A modifier that went out through a clone: note it down or up there.
+fn note_forwarded(
+    forwarded: &mut HashMap<PathBuf, Modifiers>,
+    path: &Path,
+    code: KeyCode,
+    value: i32,
+) {
+    let Some(modifier) = key_code_to_modifier(code) else {
+        return;
+    };
+    let mods = forwarded
+        .entry(path.to_path_buf())
+        .or_insert(Modifiers::empty());
+    match value {
+        KEY_PRESSED => *mods |= modifier,
+        KEY_RELEASED => *mods &= !modifier,
+        _ => {}
+    }
+}
+
+/// One key event, judged by the hotkeys and the sluice.
+struct Judged {
+    verdict: KeyVerdict,
+    /// Held events to send ahead of it.
+    release: Vec<Replay<HeldKey>>,
+    /// It goes on through its clone (if it has one).
+    passes: bool,
+}
+
+/// Judge one key event: the hotkeys first, then the sluice. The caller
+/// sends what it lets out, and then notes a passing modifier of a grabbed
+/// keyboard as down or up on its clone ([`note_forwarded`]), in that order:
+/// what goes out ahead of the modifier goes out without it.
+fn judge(
+    state: &mut LinuxState,
+    source: Source<'_>,
+    code: KeyCode,
+    value: i32,
+    ts: Duration,
+    resyncing: bool,
+) -> Judged {
+    // During a resync the event is unreliable for state tracking (and for
+    // a block decision), but the user really typed it: forward it.
+    if resyncing {
+        return Judged {
+            verdict: KeyVerdict::default(),
+            release: Vec::new(),
+            passes: true,
+        };
+    }
+    let verdict = process_key_at(state, code, value, ts, source.path);
+    let step = sluice_step(state, source, code, value, verdict.block);
+    let passes = !verdict.block && !step.hold;
+    Judged {
+        verdict,
+        release: step.release,
+        passes,
+    }
+}
+
+/// The keyboard a key event came from, for the sluice.
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    path: &'a Path,
+    name: &'a str,
+    /// Its events go out through a clone: only then can one be held.
+    grabbed: bool,
+}
+
+/// What the sluice does with one key event.
+#[derive(Debug, Default)]
+struct SluiceStep {
+    /// Held events to send first.
+    release: Vec<Replay<HeldKey>>,
+    /// Hold this event.
+    hold: bool,
+}
+
+/// Judge a key event by the sluice, after the hotkeys judged it (`blocked`:
+/// a hotkey took it). A blocked key-down may set the mark (an end key) or
+/// close the sluice (a trigger); a click lets out what is held by its
+/// policy; a key of a grabbed keyboard that isn't the caller's own is held
+/// while the sluice is closed; a modifier always passes, but a switch of
+/// modifiers only ("Super") lets out what is held first.
+fn sluice_step(
+    state: &LinuxState,
+    device: Source<'_>,
+    code: KeyCode,
+    value: i32,
+    blocked: bool,
+) -> SluiceStep {
+    let mut step = SluiceStep::default();
+    let Some(sluice) = &state.sluice else {
+        return step;
+    };
+    let modifiers = state.listener.current_modifiers;
+    let key = key_code_to_key(code);
+    let modifier = key_code_to_modifier(code);
+    let now = Instant::now();
+    if blocked {
+        if value == KEY_PRESSED && modifier.is_none() {
+            if sluice.shared.is_mark(modifiers, key) {
+                if let Ok(mut s) = sluice.shared.state.lock() {
+                    s.mark();
+                }
+            }
+            if sluice.shared.is_trigger(modifiers, key) {
+                if let Ok(mut s) = sluice.shared.state.lock() {
+                    s.close(now);
+                }
+            }
+        }
+        return step;
+    }
+    if matches!(
+        key,
+        Some(Key::MouseLeft | Key::MouseRight | Key::MouseMiddle | Key::MouseX1 | Key::MouseX2)
+    ) {
+        if value == KEY_PRESSED {
+            if let Ok(mut s) = sluice.shared.state.lock() {
+                step.release = s.on_click();
+            }
+        }
+        return step;
+    }
+    if !device.grabbed {
+        return step;
+    }
+    let part = match value {
+        KEY_PRESSED => PressPart::Down,
+        KEY_AUTOREPEAT => PressPart::Repeat,
+        KEY_RELEASED => PressPart::Up,
+        _ => return step,
+    };
+    let Ok(mut s) = sluice.shared.state.lock() else {
+        return step;
+    };
+    if !s.config().hold_own_events && sluice.is_own_source(device.name) {
+        return step;
+    }
+    if modifier.is_some() {
+        // Never held. Only a closed sluice lets out ahead of it: one that
+        // drains holds what comes, and a modifier mustn't wait.
+        if part == PressPart::Down
+            && matches!(s.state(), SluiceState::Closed { .. })
+            && sluice.is_modifier_switch(modifiers)
+        {
+            step.release = s
+                .on_key(u32::from(code.0), part, KeyKind::Switch, now, || HeldKey {
+                    device: device.path.to_path_buf(),
+                    code: code.0,
+                    modifiers: Modifiers::empty(),
+                })
+                .release;
+        }
+        return step;
+    }
+    let kind = if part == PressPart::Down {
+        kind_of(sluice, modifiers, key)
+    } else {
+        KeyKind::Plain
+    };
+    let seen = state
+        .forwarded
+        .values()
+        .fold(Modifiers::empty(), |all, m| all | *m);
+    let out = s.on_key(u32::from(code.0), part, kind, now, || HeldKey {
+        device: device.path.to_path_buf(),
+        code: code.0,
+        modifiers: seen,
+    });
+    step.release = out.release;
+    step.hold = out.verdict == Verdict::Hold;
+    step
 }
 
 /// Send events on through a grabbed device's clone, each its own frame, so
@@ -1224,6 +1528,8 @@ mod tests {
             tap: None,
             cross_replay: Vec::new(),
             reported: ReportedDown::default(),
+            sluice: None,
+            forwarded: HashMap::new(),
         };
         (state, rx, blocking)
     }
@@ -1334,6 +1640,416 @@ mod tests {
             *phases.lock().unwrap(),
             vec![TapPhase::Pressed, TapPhase::Held, TapPhase::Released]
         );
+    }
+
+    // --- The sluice ---
+
+    use crate::sluice::{Release, SluiceConfig};
+
+    /// A grabbed listener's state with a sluice, closed, whose commands wait
+    /// in order and whose clicks send what is held first (as DanyWhere sets
+    /// it), and the sluice's control.
+    fn sluiced(hotkeys: &[&str]) -> (LinuxState, Arc<LinuxSluice>, LinuxSluiceControl) {
+        let hotkeys: Vec<Hotkey> = hotkeys.iter().map(|h| h.parse().unwrap()).collect();
+        let (mut state, _rx, _) = state_and_receiver_with(&hotkeys);
+        let sluice = LinuxSluice::new().expect("eventfd");
+        state.sluice = Some(Arc::clone(&sluice));
+        let control = LinuxSluiceControl(Arc::clone(&sluice));
+        control.set_config(SluiceConfig {
+            commands: crate::sluice::Interrupt::Hold,
+            clicks: crate::sluice::Interrupt::FlushFirst,
+            ..SluiceConfig::default()
+        });
+        control.set_switch_keys(&["Alt+Tab".parse().unwrap(), "Super".parse().unwrap()]);
+        control.close();
+        (state, sluice, control)
+    }
+
+    fn kb(n: u8) -> PathBuf {
+        PathBuf::from(format!("/dev/input/event{n}"))
+    }
+
+    /// What reaches the desktop, as (keyboard, code, value), in order.
+    type Out = Vec<(PathBuf, u16, i32)>;
+
+    /// Type one key event on keyboard `n` (grabbed, named `name`), and note
+    /// what goes out through the clones: what the sluice lets out ahead of
+    /// it, then the event itself if it passes.
+    fn type_on(
+        state: &mut LinuxState,
+        out: &mut Out,
+        n: u8,
+        name: &str,
+        code: KeyCode,
+        value: i32,
+    ) {
+        let path = kb(n);
+        let judged = judge(
+            state,
+            Source {
+                path: &path,
+                name,
+                grabbed: true,
+            },
+            code,
+            value,
+            Duration::ZERO,
+            false,
+        );
+        let live = [kb(1), kb(2)];
+        for (p, e) in held_frames(judged.release, &state.forwarded, &live) {
+            out.push((p, e.code(), e.value()));
+        }
+        if judged.passes {
+            note_forwarded(&mut state.forwarded, &path, code, value);
+            out.push((path, code.0, value));
+        }
+    }
+
+    fn type_key(state: &mut LinuxState, out: &mut Out, code: KeyCode, value: i32) {
+        type_on(state, out, 1, "AT Translated Set 2 keyboard", code, value);
+    }
+
+    fn tap(state: &mut LinuxState, out: &mut Out, code: KeyCode) {
+        type_key(state, out, code, KEY_PRESSED);
+        type_key(state, out, code, KEY_RELEASED);
+    }
+
+    /// What the listener's thread sends of the sluice at `now`.
+    fn pump(state: &LinuxState, sluice: &LinuxSluice, out: &mut Out, now: Instant) {
+        let due = sluice_due(sluice, now);
+        for (p, e) in held_frames(due, &state.forwarded, &[kb(1), kb(2)]) {
+            out.push((p, e.code(), e.value()));
+        }
+    }
+
+    fn on(n: u8, code: KeyCode, value: i32) -> (PathBuf, u16, i32) {
+        (kb(n), code.0, value)
+    }
+
+    #[test]
+    fn a_closed_sluice_holds_typed_keys_and_lets_them_out_in_order() {
+        let (mut state, sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        tap(&mut state, &mut out, KeyCode::KEY_A);
+        tap(&mut state, &mut out, KeyCode::KEY_B);
+        assert!(out.is_empty(), "held keys reached the desktop: {out:?}");
+        assert_eq!(control.state(), SluiceState::Closed { held: 4 });
+
+        control.open(Release::Replay);
+        // Typed while it drains: waits behind what was let out.
+        tap(&mut state, &mut out, KeyCode::KEY_C);
+        assert!(out.is_empty());
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(
+            out,
+            vec![
+                on(1, KeyCode::KEY_A, 1),
+                on(1, KeyCode::KEY_A, 0),
+                on(1, KeyCode::KEY_B, 1),
+                on(1, KeyCode::KEY_B, 0),
+                on(1, KeyCode::KEY_C, 1),
+                on(1, KeyCode::KEY_C, 0),
+            ]
+        );
+        assert_eq!(control.state(), SluiceState::Open);
+        out.clear();
+        tap(&mut state, &mut out, KeyCode::KEY_D);
+        assert_eq!(
+            out,
+            vec![on(1, KeyCode::KEY_D, 1), on(1, KeyCode::KEY_D, 0)]
+        );
+    }
+
+    #[test]
+    fn an_open_sluice_leaves_every_key_alone() {
+        let (mut state, _sluice, control) = sluiced(&[]);
+        control.open(Release::Replay);
+        let mut out = Vec::new();
+        tap(&mut state, &mut out, KeyCode::KEY_A);
+        assert_eq!(
+            out,
+            vec![on(1, KeyCode::KEY_A, 1), on(1, KeyCode::KEY_A, 0)]
+        );
+    }
+
+    #[test]
+    fn modifiers_pass_and_a_held_key_goes_out_with_the_modifiers_of_its_press() {
+        let (mut state, sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        type_key(&mut state, &mut out, KeyCode::KEY_LEFTSHIFT, KEY_PRESSED);
+        tap(&mut state, &mut out, KeyCode::KEY_A);
+        type_key(&mut state, &mut out, KeyCode::KEY_LEFTSHIFT, KEY_RELEASED);
+        assert_eq!(
+            out,
+            vec![
+                on(1, KeyCode::KEY_LEFTSHIFT, 1),
+                on(1, KeyCode::KEY_LEFTSHIFT, 0)
+            ]
+        );
+        out.clear();
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(
+            out,
+            vec![
+                on(1, KeyCode::KEY_LEFTSHIFT, 1),
+                on(1, KeyCode::KEY_A, 1),
+                on(1, KeyCode::KEY_LEFTSHIFT, 0),
+                on(1, KeyCode::KEY_A, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_command_waits_in_order_with_its_ctrl() {
+        let (mut state, sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        tap(&mut state, &mut out, KeyCode::KEY_A);
+        type_key(&mut state, &mut out, KeyCode::KEY_LEFTCTRL, KEY_PRESSED);
+        tap(&mut state, &mut out, KeyCode::KEY_Z);
+        type_key(&mut state, &mut out, KeyCode::KEY_LEFTCTRL, KEY_RELEASED);
+        out.clear();
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(
+            out,
+            vec![
+                on(1, KeyCode::KEY_A, 1),
+                on(1, KeyCode::KEY_A, 0),
+                on(1, KeyCode::KEY_LEFTCTRL, 1),
+                on(1, KeyCode::KEY_Z, 1),
+                on(1, KeyCode::KEY_LEFTCTRL, 0),
+                on(1, KeyCode::KEY_Z, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_end_key_marks_where_the_first_part_ends() {
+        let (mut state, sluice, control) = sluiced(&["F9"]);
+        control.set_mark_key("F9".parse().unwrap(), true);
+        let mut out = Vec::new();
+        tap(&mut state, &mut out, KeyCode::KEY_A);
+        // The end key: a hotkey, blocked, never held, and the mark.
+        tap(&mut state, &mut out, KeyCode::KEY_F9);
+        tap(&mut state, &mut out, KeyCode::KEY_B);
+        assert!(out.is_empty());
+        assert_eq!(control.held_before_mark(), 2);
+        control.open_to_mark();
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(
+            out,
+            vec![on(1, KeyCode::KEY_A, 1), on(1, KeyCode::KEY_A, 0)]
+        );
+        assert_eq!(control.state(), SluiceState::Closed { held: 2 });
+        out.clear();
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(
+            out,
+            vec![on(1, KeyCode::KEY_B, 1), on(1, KeyCode::KEY_B, 0)]
+        );
+    }
+
+    #[test]
+    fn escape_lets_everything_out_ahead_of_itself() {
+        let (mut state, _sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        tap(&mut state, &mut out, KeyCode::KEY_A);
+        type_key(&mut state, &mut out, KeyCode::KEY_ESC, KEY_PRESSED);
+        assert_eq!(
+            out,
+            vec![
+                on(1, KeyCode::KEY_A, 1),
+                on(1, KeyCode::KEY_A, 0),
+                on(1, KeyCode::KEY_ESC, 1)
+            ]
+        );
+        assert_eq!(control.state(), SluiceState::Open);
+    }
+
+    #[test]
+    fn alt_tab_sends_what_is_held_to_the_old_window_and_the_sluice_stays_closed() {
+        let (mut state, _sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        tap(&mut state, &mut out, KeyCode::KEY_A);
+        type_key(&mut state, &mut out, KeyCode::KEY_LEFTALT, KEY_PRESSED);
+        type_key(&mut state, &mut out, KeyCode::KEY_TAB, KEY_PRESSED);
+        type_key(&mut state, &mut out, KeyCode::KEY_TAB, KEY_RELEASED);
+        type_key(&mut state, &mut out, KeyCode::KEY_LEFTALT, KEY_RELEASED);
+        assert_eq!(
+            out,
+            vec![
+                on(1, KeyCode::KEY_LEFTALT, 1),
+                // Typed without Alt: Alt up for the moment.
+                on(1, KeyCode::KEY_LEFTALT, 0),
+                on(1, KeyCode::KEY_A, 1),
+                on(1, KeyCode::KEY_LEFTALT, 1),
+                on(1, KeyCode::KEY_A, 0),
+                on(1, KeyCode::KEY_TAB, 1),
+                on(1, KeyCode::KEY_TAB, 0),
+                on(1, KeyCode::KEY_LEFTALT, 0),
+            ]
+        );
+        assert!(matches!(control.state(), SluiceState::Closed { .. }));
+        out.clear();
+        tap(&mut state, &mut out, KeyCode::KEY_B);
+        assert!(out.is_empty(), "the new window's keys are held too");
+    }
+
+    #[test]
+    fn super_sends_what_is_held_first_and_passes_at_once() {
+        let (mut state, _sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        tap(&mut state, &mut out, KeyCode::KEY_A);
+        type_key(&mut state, &mut out, KeyCode::KEY_LEFTMETA, KEY_PRESSED);
+        assert_eq!(
+            out,
+            vec![
+                on(1, KeyCode::KEY_A, 1),
+                on(1, KeyCode::KEY_A, 0),
+                on(1, KeyCode::KEY_LEFTMETA, 1)
+            ]
+        );
+        assert!(matches!(control.state(), SluiceState::Closed { held: 0 }));
+    }
+
+    #[test]
+    fn a_click_sends_what_is_held_first() {
+        let (mut state, _sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        tap(&mut state, &mut out, KeyCode::KEY_A);
+        // A mouse's button: its device isn't grabbed.
+        let mouse = kb(5);
+        let judged = judge(
+            &mut state,
+            Source {
+                path: &mouse,
+                name: "Logitech mouse",
+                grabbed: false,
+            },
+            KeyCode::BTN_LEFT,
+            KEY_PRESSED,
+            Duration::ZERO,
+            false,
+        );
+        assert_eq!(judged.release.len(), 2);
+        assert!(judged.passes);
+        assert!(matches!(control.state(), SluiceState::Closed { held: 0 }));
+    }
+
+    #[test]
+    fn the_callers_own_keyboard_and_a_keyboard_not_grabbed_pass() {
+        let (mut state, _sluice, control) = sluiced(&[]);
+        control.set_own_sources(&["dotool".to_string()]);
+        let mut out = Vec::new();
+        type_on(
+            &mut state,
+            &mut out,
+            2,
+            "dotool keyboard",
+            KeyCode::KEY_V,
+            KEY_PRESSED,
+        );
+        type_on(
+            &mut state,
+            &mut out,
+            2,
+            "dotool keyboard",
+            KeyCode::KEY_V,
+            KEY_RELEASED,
+        );
+        assert_eq!(
+            out,
+            vec![on(2, KeyCode::KEY_V, 1), on(2, KeyCode::KEY_V, 0)]
+        );
+        let path = kb(3);
+        let judged = judge(
+            &mut state,
+            Source {
+                path: &path,
+                name: "keyboard someone else grabbed",
+                grabbed: false,
+            },
+            KeyCode::KEY_A,
+            KEY_PRESSED,
+            Duration::ZERO,
+            false,
+        );
+        assert!(judged.passes);
+        assert_eq!(control.state(), SluiceState::Closed { held: 0 });
+    }
+
+    #[test]
+    fn a_key_down_before_closing_keeps_its_key_up_and_repeats() {
+        let (mut state, _sluice, control) = sluiced(&[]);
+        control.open(Release::Replay);
+        let mut out = Vec::new();
+        type_key(&mut state, &mut out, KeyCode::KEY_A, KEY_PRESSED);
+        control.close();
+        type_key(&mut state, &mut out, KeyCode::KEY_A, KEY_AUTOREPEAT);
+        type_key(&mut state, &mut out, KeyCode::KEY_A, KEY_RELEASED);
+        assert_eq!(
+            out,
+            vec![
+                on(1, KeyCode::KEY_A, 1),
+                on(1, KeyCode::KEY_A, 2),
+                on(1, KeyCode::KEY_A, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_held_autorepeat_types_once_more_as_a_press_of_its_own() {
+        let (mut state, sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        type_key(&mut state, &mut out, KeyCode::KEY_A, KEY_PRESSED);
+        type_key(&mut state, &mut out, KeyCode::KEY_A, KEY_AUTOREPEAT);
+        type_key(&mut state, &mut out, KeyCode::KEY_A, KEY_RELEASED);
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(
+            out,
+            vec![
+                on(1, KeyCode::KEY_A, 1),
+                on(1, KeyCode::KEY_A, 0),
+                on(1, KeyCode::KEY_A, 1),
+                on(1, KeyCode::KEY_A, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_caller_that_says_nothing_any_more_loses_no_key() {
+        // The dead man's switch: without a refresh, the hold time runs out
+        // on the listener's own clock and everything goes out.
+        let (mut state, sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        tap(&mut state, &mut out, KeyCode::KEY_A);
+        let hold = SluiceConfig::default().max_hold;
+        pump(&state, &sluice, &mut out, Instant::now() + hold / 2);
+        assert!(out.is_empty());
+        pump(
+            &state,
+            &sluice,
+            &mut out,
+            Instant::now() + hold + Duration::from_millis(1),
+        );
+        assert_eq!(
+            out,
+            vec![on(1, KeyCode::KEY_A, 1), on(1, KeyCode::KEY_A, 0)]
+        );
+        assert_eq!(control.state(), SluiceState::Open);
+    }
+
+    #[test]
+    fn a_blocked_hotkey_is_never_held() {
+        let (mut state, _sluice, control) = sluiced(&["F9"]);
+        let mut out = Vec::new();
+        tap(&mut state, &mut out, KeyCode::KEY_F9);
+        assert!(out.is_empty());
+        assert_eq!(control.state(), SluiceState::Closed { held: 0 });
     }
 
     fn state_and_receiver() -> (LinuxState, Receiver<KeyEvent>) {

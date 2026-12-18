@@ -39,7 +39,7 @@ pub struct KeyboardListener {
     /// macOS parks its listener thread in a CFRunLoop with no periodic
     /// wakeups (see run_event_tap), so Drop must stop that loop explicitly.
     stop_wakeup: Option<Box<dyn Fn() + Send>>,
-    /// The sluice (macOS and Windows, with tap-through hotkeys).
+    /// The sluice (macOS and Windows with tap-through hotkeys, Linux with the grab).
     sluice: Option<Arc<dyn SluiceControl>>,
 }
 
@@ -120,7 +120,7 @@ impl KeyboardListener {
                 running: state.running,
                 blocking_hotkeys: state.blocking_hotkeys,
                 stop_wakeup: None,
-                sluice: None,
+                sluice: state.sluice,
             })
         }
     }

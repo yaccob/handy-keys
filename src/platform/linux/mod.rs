@@ -2,3 +2,4 @@
 
 pub(crate) mod keycode;
 pub(crate) mod listener;
+pub(crate) mod sluice;

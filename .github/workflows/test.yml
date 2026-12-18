@@ -25,3 +25,16 @@ jobs:
       # that drive real input (tests/) need a desktop session and stay local.
       - run: cargo test --lib
       - run: cargo clippy --all-targets -- -D warnings
+
+  # The sluice against the real kernel (tests/linux_sluice.rs): a uinput
+  # keyboard, a blocking manager that holds its keys, a process killed while
+  # it holds them. Run as root, which may grab and create input devices.
+  linux-sluice:
+    name: Linux sluice against the kernel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo modprobe uinput
+      - run: cargo test --test linux_sluice --no-run
+      - run: sudo -E env "PATH=$PATH" cargo test --test linux_sluice -- --ignored --test-threads=1

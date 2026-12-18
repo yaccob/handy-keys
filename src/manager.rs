@@ -187,7 +187,7 @@ pub struct HotkeyManager {
     key_repeat: Option<KeyRepeat>,
     /// Shared with the listener: tap-through paused.
     tap_paused: Option<Arc<std::sync::atomic::AtomicBool>>,
-    /// The listener's sluice (macOS, blocking managers only).
+    /// The listener's sluice (macOS and Linux, blocking managers only).
     sluice: Option<Arc<dyn SluiceControl>>,
 }
 
@@ -428,12 +428,14 @@ impl HotkeyManager {
         }
     }
 
-    /// The sluice (macOS and Windows, blocking managers): from
+    /// The sluice (macOS, Windows and Linux, blocking managers): from
     /// closing on, every key press no hotkey claims is held back, and
     /// [`HotkeyManager::open_sluice`] lets it out later in the order typed.
     fn sluice(&self) -> Result<&Arc<dyn SluiceControl>> {
         self.sluice.as_ref().ok_or_else(|| {
-            Error::Platform("the sluice needs a blocking manager on macOS or Windows".to_string())
+            Error::Platform(
+                "the sluice needs a blocking manager on macOS, Windows or Linux".to_string(),
+            )
         })
     }
 
@@ -513,6 +515,15 @@ impl HotkeyManager {
     /// [`crate::SluiceGate`]); macOS doesn't read it.
     pub fn sluice_gate(&self) -> Result<Arc<crate::SluiceGate>> {
         Ok(self.sluice()?.gate())
+    }
+
+    /// Linux: the input devices (by the beginning of their names) whose
+    /// keys are the caller's own, such as the uinput keyboard of dotool or
+    /// ydotool it types through: they pass a closed sluice. Ignored on macOS,
+    /// where the caller's own events are told by their process.
+    pub fn set_sluice_own_sources(&self, names: &[String]) -> Result<()> {
+        self.sluice()?.set_own_sources(names);
+        Ok(())
     }
 
     pub fn set_sluice_trigger(&self, id: HotkeyId, on: bool) -> Result<()> {

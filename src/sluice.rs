@@ -1,7 +1,7 @@
 //! The sluice: from a trigger on, it holds back the keys no hotkey claims,
 //! and lets them out later, in the order they were typed.
 //!
-//! macOS and Windows: a caller that pastes text it is still
+//! macOS, Windows, and Linux with the grab (see `platform::linux::sluice`): a caller that pastes text it is still
 //! working on (a dictation) closes the sluice when it starts, so what the
 //! user types meanwhile lands behind the text instead of in front of it, and
 //! a letter typed right after a start key never slips through to the
@@ -52,7 +52,9 @@ use crate::types::{Hotkey, Key, Modifiers};
 /// manager's [`SluiceControl`].
 pub(crate) struct SluiceShared<E> {
     pub state: Mutex<Sluice<E>>,
-    /// Wakes the watcher when the sluice's deadlines may have changed.
+    /// Wakes the watcher when the sluice's deadlines may have changed
+    /// (macOS; Linux's listener looks at them at each wakeup).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub wake: Condvar,
     /// Blocking hotkeys whose key-down closes the sluice in the tap callback.
     pub triggers: Mutex<HashSet<Hotkey>>,
@@ -107,7 +109,7 @@ impl<E> SluiceShared<E> {
     }
 }
 
-/// What the manager may do with a listener's sluice (macOS and Windows).
+/// What the manager may do with a listener's sluice (macOS, Windows and Linux).
 pub(crate) trait SluiceControl: Send + Sync {
     fn close(&self);
     fn open(&self, release: Release);
@@ -122,18 +124,28 @@ pub(crate) trait SluiceControl: Send + Sync {
     fn set_switch_keys(&self, hotkeys: &[Hotkey]);
     /// The caller's gate ([`SluiceGate`]).
     fn gate(&self) -> Arc<SluiceGate>;
+    /// Linux: the names (prefixes) of the input devices whose keys are the
+    /// caller's own, such as dotool's keyboard: they pass a closed sluice.
+    /// Elsewhere the caller's own events are known otherwise.
+    fn set_own_sources(&self, _names: &[String]) {}
 }
 
 /// Where the caller allows the sluice to hold a fresh key press: one window
 /// (by its handle's value) until a moment. The caller, which knows whether
 /// the field with the focus takes a password, keeps it open while it is
 /// sure; a gate that ran out, or that names another window than the one in
-/// front, holds nothing. Read by the Windows hook only; macOS protects
-/// secure fields itself.
+/// front, holds nothing. Read by the Windows hook, and by the Linux listener
+/// with the one window [`LINUX_WINDOW`] (evdev knows no window); macOS
+/// protects secure fields itself.
 #[derive(Debug, Default)]
 pub struct SluiceGate {
     open: Mutex<Option<(isize, Instant)>>,
 }
+
+/// The window a Linux caller opens the gate for: the listener under the grab
+/// can't tell windows apart, so the caller's look at the focused field
+/// stands for whatever is in front.
+pub const LINUX_WINDOW: isize = 0;
 
 impl SluiceGate {
     /// Allow holding for keys typed while `window` is in front, until
