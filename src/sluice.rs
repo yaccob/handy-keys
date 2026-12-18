@@ -1518,4 +1518,35 @@ mod tests {
         );
         assert!(!asked, "nothing waiting, nothing asked");
     }
+
+    /// W1 (review): Windows' `SendInput` waits for the low-level hook to
+    /// judge each event it sends, and the hook asks the outbox (and the
+    /// sluice) first. A send under the outbox's lock keeps the hook waiting
+    /// until Windows removes it.
+    #[test]
+    fn the_outbox_sends_with_no_lock_of_its_own_held() {
+        let outbox: Outbox<u32> = Outbox::default();
+        let hook_waited = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            outbox.send(
+                vec![1],
+                || true,
+                |_| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let outbox = &outbox;
+                    scope.spawn(move || {
+                        let _ = outbox.waiting();
+                        let _ = tx.send(());
+                    });
+                    if rx.recv_timeout(Duration::from_millis(300)).is_err() {
+                        hook_waited.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                },
+            );
+        });
+        assert!(
+            !hook_waited.load(std::sync::atomic::Ordering::SeqCst),
+            "the hook waited for the outbox's lock while it sent"
+        );
+    }
 }

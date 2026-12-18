@@ -522,3 +522,322 @@ fn the_marks_of_what_goes_out_are_told_apart() {
     assert_eq!(win_sluice::seq_of(MENU_MASK_EXTRA_INFO), None);
     assert_eq!(win_sluice::seq_of(0), None);
 }
+
+// --- Review #340: red tests for the findings ---
+
+const VK_CTRL_L_REVIEW: u16 = 0xA2;
+const VK_L: u16 = 0x4C;
+
+thread_local! {
+    static SENDING: RefCell<Option<WinSluiceArc>> = const { RefCell::new(None) };
+    static HOOK_HUNG: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `SendInput` hands each event to the low-level hook synchronously, on the
+/// hook's thread, and waits for it up to `LowLevelHooksTimeout` (Windows 7
+/// and later then remove the hook). This send asks, from another thread,
+/// what the hook asks first for a replayed event: the sluice's lock, then
+/// the outbox's.
+fn send_as_windows_does(keys: &[(HeldKey, usize)]) {
+    let sluice = SENDING.with(|s| s.borrow().clone()).expect("a sluice");
+    for _ in keys {
+        let (tx, rx) = mpsc::channel();
+        let hook = Arc::clone(&sluice);
+        std::thread::spawn(move || {
+            let _state = hook.lock();
+            let _ = hook.outbox.waiting();
+            let _ = tx.send(());
+        });
+        if rx.recv_timeout(Duration::from_millis(300)).is_err() {
+            HOOK_HUNG.with(|h| h.set(true));
+            return;
+        }
+    }
+}
+
+#[test]
+fn review_the_hook_never_waits_for_a_lock_the_sluice_holds_while_it_sends() {
+    let looks = Looks {
+        front,
+        reaches,
+        send: send_as_windows_does,
+    };
+    REACHES.with(|r| r.set(true));
+    let sluice = WinSluice::new(looks);
+    SENDING.with(|s| *s.borrow_mut() = Some(Arc::clone(&sluice)));
+    let now = Instant::now();
+    let a = HeldKey {
+        vk: VK_A,
+        scan: 0,
+        extended: false,
+        is_key_down: true,
+    };
+    {
+        let mut s = sluice.lock().unwrap();
+        s.close(now);
+        s.on_key(u32::from(VK_A), PressPart::Down, KeyKind::Plain, now, || a);
+    }
+    WinSluiceControl(Arc::clone(&sluice)).open(Release::Replay);
+    assert!(
+        !HOOK_HUNG.with(Cell::get),
+        "the hook waited for the sluice's lock longer than LowLevelHooksTimeout"
+    );
+}
+
+/// Win+L, nothing held: Win and L reach the system as typed, so the
+/// screen locks (an injected Win+L never locks; only the physical one or
+/// `LockWorkStation` does).
+#[test]
+fn review_win_l_locks_the_screen_at_once() {
+    let sluice = rig(&[]);
+    WinSluiceControl(Arc::clone(&sluice)).set_switch_keys(&[
+        "Alt+Tab".parse().unwrap(),
+        "Super+Tab".parse().unwrap(),
+        "Super+D".parse().unwrap(),
+    ]);
+    close(&sluice);
+    let win_blocked = down(VK_WIN_L);
+    let l_blocked = down(VK_L);
+    assert!(
+        !win_blocked && !l_blocked,
+        "Win+L waits in the sluice: Win held {win_blocked}, L held {l_blocked}"
+    );
+    assert!(!up(VK_L) && !up(VK_WIN_L), "their releases pass too");
+    assert_eq!(state(&sluice), SluiceState::Closed { held: 0 });
+}
+
+/// Win+L with keys held: they go out first, to the window they were typed
+/// in, Win follows them, and L never reaches the application as an "l".
+#[test]
+fn review_win_l_with_keys_held_sends_them_first_and_types_no_l() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    down(VK_WIN_L);
+    let l_blocked = down(VK_L);
+    let out = sent();
+    assert_eq!(
+        out.first(),
+        Some(&(VK_A, true)),
+        "what was held goes first: {out:?}"
+    );
+    assert!(
+        !l_blocked || !out.contains(&(VK_L, true)),
+        "L passed with Win held by the sluice: {out:?}"
+    );
+    assert!(
+        l_blocked || out.contains(&(VK_WIN_L, true)),
+        "L reaches the system without Win: {out:?}"
+    );
+}
+
+#[test]
+fn review_a_modifier_whose_release_the_secure_desktop_swallowed_is_held_next_time() {
+    let sluice = rig(&[]);
+    // Ctrl+Alt+Del while nothing is held: Del and both releases happen on
+    // the secure desktop, out of the hook's sight.
+    assert!(!down(VK_CTRL_L_REVIEW));
+    assert!(!down(VK_ALT_L));
+    reconcile_modifiers_in_context();
+    // Back, a dictation runs: Ctrl+Z typed during it.
+    close(&sluice);
+    let ctrl_held = down(VK_CTRL_L_REVIEW);
+    let z_held = down(0x5A);
+    assert!(
+        ctrl_held == z_held,
+        "Ctrl and Z part ways: Ctrl held {ctrl_held}, Z held {z_held}"
+    );
+}
+
+#[test]
+fn review_a_key_the_gate_wont_hold_keeps_the_shift_the_sluice_holds() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(down(VK_SHIFT_L), "Shift held");
+    // The focus moved to a password field: the look shut the gate.
+    sluice.shared.gate.shut();
+    let a_blocked = down(VK_A);
+    assert!(
+        a_blocked || sent().contains(&(VK_SHIFT_L, true)),
+        "'A' reaches the password field as 'a': the system never saw Shift"
+    );
+}
+
+#[test]
+fn review_a_key_the_gate_wont_hold_never_overtakes_what_is_held() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A));
+    sluice.shared.gate.shut();
+    let e_blocked = down(VK_E);
+    let out = sent();
+    assert!(
+        e_blocked || out.first() == Some(&(VK_A, true)),
+        "E reaches the application before the A typed earlier: {out:?}"
+    );
+}
+
+#[test]
+fn review_a_shift_pressed_before_the_close_comes_out_with_its_key() {
+    let sluice = rig(&[]);
+    assert!(!down(VK_SHIFT_L), "open: Shift reaches the system");
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    assert!(!up(VK_SHIFT_L));
+    let out = keys(&open_all(&sluice));
+    let a = out.iter().position(|k| *k == (VK_A, true)).unwrap();
+    assert!(
+        out[..a].contains(&(VK_SHIFT_L, true)),
+        "'A' comes out as 'a': {out:?}"
+    );
+}
+
+#[test]
+fn review_what_waits_in_the_outbox_leaves_nothing_pressed() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(down(VK_SHIFT_L), "held");
+    // An administrator's window is in front when the dictation ends.
+    REACHES.with(|r| r.set(false));
+    assert!(open_all(&sluice).is_empty());
+    // The replay never comes back: the watcher stops waiting for it.
+    let out = sluice
+        .lock()
+        .unwrap()
+        .tick(Instant::now() + Duration::from_secs(5));
+    sluice.let_out_numbered(out);
+    // Shift let go of, then an ordinary window in front again.
+    up(VK_SHIFT_L);
+    REACHES.with(|r| r.set(true));
+    sluice.let_out(Vec::new());
+    let out = sent();
+    let downs = out.iter().filter(|k| **k == (VK_SHIFT_L, true)).count();
+    let ups = out.iter().filter(|k| **k == (VK_SHIFT_L, false)).count();
+    assert_eq!(downs, ups, "Shift stays down for the system: {out:?}");
+}
+
+// --- Red tests for the findings the review left without one ---
+
+/// W7: a click of the person's may move the focus into a password field
+/// within the same window: the gate shuts until the next look says so.
+#[test]
+fn review_a_persons_click_shuts_the_gate_until_the_next_look() {
+    use windows::Win32::UI::WindowsAndMessaging::{MSLLHOOKSTRUCT, WM_LBUTTONDOWN};
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(sluice.shared.gate.allows(Some(FRONT), Instant::now()));
+    let info = MSLLHOOKSTRUCT::default();
+    // SAFETY: the hook reads the structure during the call only.
+    unsafe {
+        mouse_hook_proc(
+            0,
+            WPARAM(WM_LBUTTONDOWN as usize),
+            LPARAM(&info as *const MSLLHOOKSTRUCT as isize),
+        );
+    }
+    assert!(
+        !sluice.shared.gate.allows(Some(FRONT), Instant::now()),
+        "the gate stays open after a click"
+    );
+}
+
+/// W10: a key another program injected (a remapping tool, an on-screen
+/// keyboard) is typed like any other: held in order, not sent ahead.
+#[test]
+fn review_another_programs_injected_key_is_held_in_order() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A));
+    let e_blocked = event(VK_E, 0, true, LLKHF_INJECTED.0, 0);
+    assert!(e_blocked, "another program's E overtakes the A typed earlier");
+    event(VK_E, 0, false, LLKHF_INJECTED.0, 0);
+    let out = keys(&open_all(&sluice));
+    assert_eq!(
+        out,
+        vec![(VK_A, true), (VK_A, false), (VK_E, true), (VK_E, false)]
+    );
+}
+
+/// W10: DanyWhere's own paste (Enigo's mark) passes a closed sluice.
+#[test]
+fn review_danywheres_own_paste_passes() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(!event(VK_CTRL_L, 0, true, LLKHF_INJECTED.0, 100));
+    assert!(!event(0x56, 0, true, LLKHF_INJECTED.0, 100));
+    assert!(!event(0x56, 0, false, LLKHF_INJECTED.0, 100));
+    assert!(!event(VK_CTRL_L, 0, false, LLKHF_INJECTED.0, 100));
+    assert_eq!(state(&sluice), SluiceState::Closed { held: 0 });
+}
+
+/// A Unicode character another program sent (VK_PACKET) goes out again as
+/// that character.
+#[test]
+fn review_a_unicode_packet_goes_out_as_its_character() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_UNICODE;
+    let packet = HeldKey {
+        vk: 0xE7,
+        scan: 0x00E9,
+        extended: false,
+        is_key_down: true,
+    };
+    let inputs = win_sluice::key_inputs(&[(packet, REPLAY_EXTRA_INFO)]);
+    // SAFETY: a keyboard input.
+    let ki = unsafe { inputs[0].Anonymous.ki };
+    assert_eq!(ki.wVk.0, 0, "VK_PACKET is sent as a Unicode input");
+    assert_eq!(ki.wScan, 0x00E9);
+    assert!(ki.dwFlags.contains(KEYEVENTF_UNICODE));
+}
+
+/// W11: a tap-through key tapped while the sluice holds is typed like any
+/// other key: it waits behind what is held instead of going out at once.
+#[test]
+fn review_a_tapped_tap_through_key_waits_in_the_sluice() {
+    let sluice = rig(&[]);
+    let hotkeys: crate::tap_through::TapThroughHotkeys = Default::default();
+    hotkeys
+        .lock()
+        .unwrap()
+        .insert("Space".parse().unwrap(), Duration::from_millis(300));
+    HOOK_CONTEXT.with(|cell| {
+        cell.borrow_mut().as_mut().unwrap().tap_through = Some(WinTap {
+            hotkeys,
+            shared: Arc::new(crate::tap_through::TapShared::with_pause(Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            ))),
+            report: Arc::new(|_| {}),
+        });
+    });
+    close(&sluice);
+    assert!(tap(VK_A));
+    down(VK_SPACE);
+    up(VK_SPACE);
+    assert!(sent().is_empty(), "nothing goes out while held");
+    let out = keys(&open_all(&sluice));
+    assert_eq!(
+        out,
+        vec![
+            (VK_A, true),
+            (VK_A, false),
+            (VK_SPACE, true),
+            (VK_SPACE, false)
+        ],
+        "the tapped Space waits behind the A"
+    );
+}
+
+/// W12: a panic under the sluice's lock loses nothing it held.
+#[test]
+fn review_a_poisoned_sluice_still_lets_out_what_it_held() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A));
+    let poisoner = Arc::clone(&sluice);
+    let _ = std::thread::spawn(move || {
+        let _held = poisoner.shared.state.lock();
+        panic!("poison the sluice's lock");
+    })
+    .join();
+    let out = keys(&open_all(&sluice));
+    assert_eq!(out, vec![(VK_A, true), (VK_A, false)]);
+}
