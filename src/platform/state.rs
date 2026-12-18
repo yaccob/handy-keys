@@ -363,18 +363,42 @@ pub fn hearing(
 /// Back on our desktop after another one had the input: every key held then
 /// and not reported up meanwhile was let go of there, so its press is
 /// forgotten and its next key-down is a fresh one. A key reported up
-/// meanwhile (`ended`) keeps its press until its key-up: still held, its
-/// repeats would read as a fresh press, type into the application or start a
-/// hotkey of their own. Released over there, its next press goes to nobody
-/// until its key-up, which the hook can't tell from a repeat.
+/// meanwhile (`ended`) keeps its press only while it still reads as held
+/// (`held`): its repeats would read as a fresh press, type into the
+/// application or start a hotkey of their own. One that reads up was let
+/// go of over there ([`forget_ended_keys_read_up`]).
 #[cfg(any(target_os = "windows", test))]
 pub fn forget_presses_back_on_our_desktop(
     down_keys: &mut HashSet<u16>,
     presses: &mut PressBlocking,
-    ended: &HashSet<u16>,
+    ended: &mut HashSet<u16>,
+    held: impl FnMut(u16) -> bool,
 ) {
+    forget_ended_keys_read_up(down_keys, presses, ended, held);
     down_keys.retain(|vk| ended.contains(vk));
     presses.decided.retain(|vk, _| ended.contains(vk));
+}
+
+/// The keys reported up while the hook couldn't hear them (`ended`) that
+/// read up now (`held` false): their key-up came where the hook couldn't
+/// hear it, so their press is over, and their next key-down is the
+/// person's fresh press, not a repeat that goes to nobody. A key that
+/// still reads as held keeps its press until its key-up.
+#[cfg(any(target_os = "windows", test))]
+pub fn forget_ended_keys_read_up(
+    down_keys: &mut HashSet<u16>,
+    presses: &mut PressBlocking,
+    ended: &mut HashSet<u16>,
+    mut held: impl FnMut(u16) -> bool,
+) {
+    ended.retain(|&vk| {
+        if held(vk) {
+            return true;
+        }
+        down_keys.remove(&vk);
+        presses.decided.remove(&vk);
+        false
+    });
 }
 
 #[cfg(test)]
@@ -466,13 +490,55 @@ mod hearing_tests {
         let mut presses = PressBlocking::default();
         presses.decide(SPACE, PressPhase::Down, true);
         presses.decide(A, PressPhase::Down, false);
-        let ended: HashSet<u16> = [SPACE].into();
-        forget_presses_back_on_our_desktop(&mut down_keys, &mut presses, &ended);
+        let mut ended: HashSet<u16> = [SPACE].into();
+        // Space is still held.
+        forget_presses_back_on_our_desktop(&mut down_keys, &mut presses, &mut ended, |vk| {
+            vk == SPACE
+        });
         assert_eq!(down_keys, [SPACE].into());
         assert_eq!(ended, [SPACE].into());
         assert!(presses.decide(SPACE, PressPhase::Repeat, false));
         assert!(presses.decide(SPACE, PressPhase::Up, false));
         assert!(!presses.decided.contains_key(&A));
+    }
+
+    /// Ctrl+Return held when the screen locks, Return let go of on the
+    /// lock screen: back on our desktop it reads up, so its next press is
+    /// a fresh one, the person's, not a repeat of the blocked press that
+    /// goes to nobody.
+    #[test]
+    fn back_on_our_desktop_a_key_ended_and_let_go_of_meanwhile_is_forgotten() {
+        const RETURN: u16 = 0x0D;
+        let mut down_keys: HashSet<u16> = [RETURN].into();
+        let mut presses = PressBlocking::default();
+        presses.decide(RETURN, PressPhase::Down, true);
+        let mut ended: HashSet<u16> = [RETURN].into();
+        forget_presses_back_on_our_desktop(&mut down_keys, &mut presses, &mut ended, |_| false);
+        assert!(ended.is_empty());
+        assert!(down_keys.is_empty());
+        assert!(presses.decided.is_empty());
+        // Its next key-down is decided afresh: it passes where it matches
+        // no hotkey.
+        assert!(!presses.decide(RETURN, PressPhase::Down, false));
+    }
+
+    /// A key ended while a window above us was in front and let go of
+    /// there: once the hook hears again and the key reads up, its press is
+    /// forgotten; one still held keeps it.
+    #[test]
+    fn a_key_ended_behind_a_window_above_us_is_forgotten_once_it_reads_up() {
+        const RETURN: u16 = 0x0D;
+        const TAB: u16 = 0x09;
+        let mut down_keys: HashSet<u16> = [RETURN, TAB].into();
+        let mut presses = PressBlocking::default();
+        presses.decide(RETURN, PressPhase::Down, true);
+        presses.decide(TAB, PressPhase::Down, true);
+        let mut ended: HashSet<u16> = [RETURN, TAB].into();
+        forget_ended_keys_read_up(&mut down_keys, &mut presses, &mut ended, |vk| vk == TAB);
+        assert_eq!(ended, [TAB].into());
+        assert_eq!(down_keys, [TAB].into());
+        assert!(!presses.decided.contains_key(&RETURN));
+        assert!(presses.decide(TAB, PressPhase::Repeat, false));
     }
 }
 

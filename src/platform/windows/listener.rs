@@ -29,9 +29,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::error::Result;
 use crate::platform::state::{
-    forget_presses_back_on_our_desktop, hearing, release_events, reports_click, stale_modifiers,
-    swallow_modifier_event, BlockingHotkeys, FrontRights, Hearing, PressBlocking, PressPhase,
-    ReportedDown, RECONCILABLE,
+    forget_ended_keys_read_up, forget_presses_back_on_our_desktop, hearing, release_events,
+    reports_click, stale_modifiers, swallow_modifier_event, BlockingHotkeys, FrontRights, Hearing,
+    PressBlocking, PressPhase, ReportedDown, RECONCILABLE,
 };
 use crate::tap_through::{
     self, Current, Flushed, Outcome, PressPart, TapConfig, TapPhase, TapReporter, TapShared,
@@ -265,8 +265,8 @@ struct HookContext {
     reported: ReportedDown<u16>,
     /// Keys and buttons reported up while the hook couldn't hear them: what
     /// comes of them until their key-up is reported to nobody, and blocked
-    /// or passed by its press as before, also once back on our desktop
-    /// ([`forget_presses_back_on_our_desktop`]).
+    /// or passed by its press as before, as long as the key still reads as
+    /// held once the hook hears again ([`forget_ended_keys_read_up`]).
     ended: HashSet<u16>,
     /// The hook heard nothing at the last look because another desktop
     /// had the input (UAC, the lock screen): back on ours, every key not
@@ -468,10 +468,30 @@ fn end_unheard_presses(ctx: &mut HookContext) {
 /// The hook hears our desktop again after another one had the input: every
 /// key held then and not ended was let go of there (a password typed, a
 /// prompt answered), so its press is forgotten; a key ended keeps its press
-/// until its key-up ([`forget_presses_back_on_our_desktop`]).
-fn back_on_our_desktop(ctx: &mut HookContext) {
+/// until its key-up only while it reads as held (`held`,
+/// [`forget_presses_back_on_our_desktop`]).
+fn back_on_our_desktop(ctx: &mut HookContext, held: impl FnMut(u16) -> bool) {
     ctx.desktop_away = false;
-    forget_presses_back_on_our_desktop(&mut ctx.down_keys, &mut ctx.presses, &ctx.ended);
+    forget_presses_back_on_our_desktop(&mut ctx.down_keys, &mut ctx.presses, &mut ctx.ended, held);
+}
+
+/// Whether the key of `vk` is held now, as the system's async key state
+/// says, for a key ended while the hook couldn't hear it
+/// ([`HookContext::ended`]). Read only once the hook hears again, on our
+/// desktop, where the reading is the keyboard's. A mouse button counts as
+/// held: the async state reads the physical buttons, not the logical ones
+/// the hook names where the buttons are swapped, so its press waits for
+/// its release as before.
+fn ended_key_held(vk: u16) -> bool {
+    if matches!(
+        VIRTUAL_KEY(vk),
+        VK_LBUTTON | VK_RBUTTON | VK_MBUTTON | VK_XBUTTON1 | VK_XBUTTON2
+    ) {
+        return true;
+    }
+    // SAFETY: a plain query of a key's state.
+    let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
+    state as u16 & 0x8000 != 0
 }
 
 /// How often the message loop asks whether the hook still hears the keys,
@@ -480,26 +500,36 @@ const HEARING_LOOK_EVERY: Duration = Duration::from_millis(100);
 
 /// The message loop's look: where something is reported down and the hook
 /// can't hear its key-up any more, it is reported up now; back on our
-/// desktop, the presses of before are forgotten. Taking this one call out
-/// of the loop leaves a lost key-up to the key's next key-up, as before.
+/// desktop, the presses of before are forgotten, and once the hook hears
+/// again, so is that of a key ended meanwhile that reads up. Taking this one
+/// call out of the loop leaves a lost key-up to the key's next key-up, as
+/// before.
 fn look_at_hearing() {
     HOOK_CONTEXT.with(|cell| {
         if let Some(ctx) = cell.borrow_mut().as_mut() {
-            if !ctx.reported.any() && !ctx.desktop_away {
+            if !ctx.reported.any() && !ctx.desktop_away && ctx.ended.is_empty() {
                 return;
             }
             let heard_in = ctx.heard_in;
-            settle_hearing(ctx, hook_hears(heard_in));
+            settle_hearing(ctx, hook_hears(heard_in), ended_key_held);
         }
     });
 }
 
-/// What follows from `hearing` for what is reported down.
-fn settle_hearing(ctx: &mut HookContext, hearing: Hearing) {
+/// What follows from `hearing` for what is reported down; `held` reads
+/// whether a key ended meanwhile is still held.
+fn settle_hearing(ctx: &mut HookContext, hearing: Hearing, held: impl FnMut(u16) -> bool) {
     match hearing {
         Hearing::Yes => {
             if ctx.desktop_away {
-                back_on_our_desktop(ctx);
+                back_on_our_desktop(ctx, held);
+            } else {
+                forget_ended_keys_read_up(
+                    &mut ctx.down_keys,
+                    &mut ctx.presses,
+                    &mut ctx.ended,
+                    held,
+                );
             }
         }
         Hearing::OtherDesktop => {
@@ -1855,7 +1885,8 @@ mod tests {
             .expect("context set above");
         assert_eq!(keys_of(&rx), vec![(Key::Return, false)]);
         assert!(ctx.desktop_away);
-        settle_hearing(&mut ctx, Hearing::Yes);
+        // Return was let go of on the lock screen: it reads up.
+        settle_hearing(&mut ctx, Hearing::Yes, |_| false);
         assert!(!ctx.desktop_away);
         assert!(ctx.presses.decided.is_empty());
         assert!(ctx.ended.is_empty());
@@ -1868,15 +1899,15 @@ mod tests {
         // front: the hotkey ends now, though Return may still be down.
         let (mut ctx, rx) = context(Modifiers::CTRL_LEFT);
         hold_ctrl_return(&mut ctx);
-        settle_hearing(&mut ctx, Hearing::WindowAbove);
+        settle_hearing(&mut ctx, Hearing::WindowAbove, never_read);
         assert_eq!(keys_of(&rx), vec![(Key::Return, false)]);
         assert!(!ctx.reported.any());
         // Asked again while the window stays: nothing more.
-        settle_hearing(&mut ctx, Hearing::WindowAbove);
+        settle_hearing(&mut ctx, Hearing::WindowAbove, never_read);
         assert!(keys_of(&rx).is_empty());
         // Back in an ordinary window with Return still held: its repeats
         // stay blocked and go to nobody, and so does its key-up.
-        settle_hearing(&mut ctx, Hearing::Yes);
+        settle_hearing(&mut ctx, Hearing::Yes, |vk| vk == 0x0D);
         assert_eq!(
             press_part(&mut ctx.down_keys, 0x0D, true),
             PressPart::Repeat
@@ -1891,6 +1922,34 @@ mod tests {
         assert_eq!(press_part(&mut ctx.down_keys, 0x0D, true), PressPart::Down);
     }
 
+    /// Where the hook can't hear, nothing reads whether a key is held.
+    fn never_read(vk: u16) -> bool {
+        panic!("key {vk:#x} read while the hook can't hear")
+    }
+
+    #[test]
+    fn a_key_let_go_of_behind_a_window_above_us_is_the_persons_again() {
+        // Ctrl+Return held when a window run as administrator comes to the
+        // front, Return let go of there: back in an ordinary window it reads
+        // up, so its next press is a fresh one, decided anew.
+        let (mut ctx, rx) = context(Modifiers::empty());
+        hold_ctrl_return(&mut ctx);
+        settle_hearing(&mut ctx, Hearing::WindowAbove, never_read);
+        assert_eq!(keys_of(&rx), vec![(Key::Return, false)]);
+        settle_hearing(&mut ctx, Hearing::Yes, |_| false);
+        assert!(ctx.ended.is_empty());
+        assert_eq!(ended_key_event(&mut ctx, 0x0D, true), None);
+        assert_eq!(press_part(&mut ctx.down_keys, 0x0D, true), PressPart::Down);
+        assert!(!ctx.presses.decide(0x0D, PressPhase::Down, false));
+    }
+
+    #[test]
+    fn a_mouse_button_ended_counts_as_held_until_its_release() {
+        for vk in [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2] {
+            assert!(ended_key_held(vk.0), "{vk:?}");
+        }
+    }
+
     #[test]
     fn a_click_held_when_the_hook_goes_deaf_ends_and_its_release_goes_nowhere() {
         let (mut ctx, rx) = context(Modifiers::CTRL_LEFT);
@@ -1901,7 +1960,7 @@ mod tests {
         .expect("hotkey")]));
         assert!(button_event(&mut ctx, Key::MouseRight, true).0);
         assert_eq!(keys_of(&rx), vec![(Key::MouseRight, true)]);
-        settle_hearing(&mut ctx, Hearing::OtherDesktop);
+        settle_hearing(&mut ctx, Hearing::OtherDesktop, never_read);
         assert_eq!(keys_of(&rx), vec![(Key::MouseRight, false)]);
         // Its release, should it still come: blocked as its press was, and
         // reported to nobody.
