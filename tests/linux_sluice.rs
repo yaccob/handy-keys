@@ -241,9 +241,11 @@ fn child(mode: &str) -> (Child, impl Iterator<Item = String>) {
     (child, lines)
 }
 
+/// Reads on until the child said `word`. With one test thread the harness
+/// writes "test … ... " before the child's first word, on the same line.
 fn wait_for(lines: &mut impl Iterator<Item = String>, word: &str) {
     assert!(
-        lines.any(|l| l.trim() == word),
+        lines.any(|l| l.trim_end().ends_with(word)),
         "the child never said {word}"
     );
 }

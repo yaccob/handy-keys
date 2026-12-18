@@ -32,9 +32,10 @@ jobs:
   linux-sluice:
     name: Linux sluice against the kernel
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo modprobe uinput
       - run: cargo test --test linux_sluice --no-run
-      - run: sudo -E env "PATH=$PATH" "HOME=$HOME" cargo test --test linux_sluice -- --ignored --test-threads=1
+      - run: sudo -E env "PATH=$PATH" "HOME=$HOME" cargo test --test linux_sluice -- --ignored --test-threads=1 --nocapture
