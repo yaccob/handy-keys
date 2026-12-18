@@ -448,7 +448,7 @@ impl<E> TapThrough<E> {
     }
 
     /// Whether a press of `key_id` is held back, not yet decided.
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn is_pending(&self, key_id: u32) -> bool {
         self.pending.as_ref().is_some_and(|p| p.key_id == key_id)
     }
