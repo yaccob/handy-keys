@@ -1,7 +1,7 @@
 //! The sluice: from a trigger on, it holds back the keys no hotkey claims,
 //! and lets them out later, in the order they were typed.
 //!
-//! An experiment (macOS only): a caller that pastes text it is still
+//! macOS and Windows: a caller that pastes text it is still
 //! working on (a dictation) closes the sluice when it starts, so what the
 //! user types meanwhile lands behind the text instead of in front of it, and
 //! a letter typed right after a start key never slips through to the
@@ -34,9 +34,15 @@
 //!   the held keys; the sluice also opens after [`SluiceConfig::max_hold`]
 //!   and once [`SluiceConfig::max_events`] are held; a caller still at work
 //!   refreshes the hold time ([`Sluice::refresh`]).
+//! - **Windows:** modifier keys are events of their own there, so the hook
+//!   holds them too, in order, or a held key would come out without its
+//!   Shift; it holds a fresh press only while the caller's [`SluiceGate`]
+//!   is open for the window in front (no password field there) and a replay
+//!   can reach that window (no window of higher rights, no other desktop);
+//!   events another program injected always pass.
 
 use std::collections::HashSet;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::tap_through::PressPart;
@@ -54,6 +60,8 @@ pub(crate) struct SluiceShared<E> {
     pub marks: Mutex<HashSet<Hotkey>>,
     /// Keys that switch the window in front ([`KeyKind::Switch`]).
     pub switches: Mutex<HashSet<Hotkey>>,
+    /// Where the caller allows holding (read by the Windows hook).
+    pub gate: Arc<SluiceGate>,
 }
 
 impl<E> SluiceShared<E> {
@@ -64,6 +72,7 @@ impl<E> SluiceShared<E> {
             triggers: Mutex::new(HashSet::new()),
             marks: Mutex::new(HashSet::new()),
             switches: Mutex::new(HashSet::new()),
+            gate: Arc::new(SluiceGate::default()),
         }
     }
 
@@ -74,6 +83,8 @@ impl<E> SluiceShared<E> {
     }
 
     /// Whether a key-down with these modifiers and this key sets the mark.
+    // Windows has no mark: what is typed follows all the caller inserts.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub(crate) fn is_mark(&self, modifiers: Modifiers, key: Option<Key>) -> bool {
         Self::any_matches(&self.marks, modifiers, key)
     }
@@ -96,7 +107,7 @@ impl<E> SluiceShared<E> {
     }
 }
 
-/// What the manager may do with a listener's sluice (macOS only).
+/// What the manager may do with a listener's sluice (macOS and Windows).
 pub(crate) trait SluiceControl: Send + Sync {
     fn close(&self);
     fn open(&self, release: Release);
@@ -109,6 +120,47 @@ pub(crate) trait SluiceControl: Send + Sync {
     fn refresh(&self);
     fn set_mark_key(&self, hotkey: Hotkey, on: bool);
     fn set_switch_keys(&self, hotkeys: &[Hotkey]);
+    /// The caller's gate ([`SluiceGate`]).
+    fn gate(&self) -> Arc<SluiceGate>;
+}
+
+/// Where the caller allows the sluice to hold a fresh key press: one window
+/// (by its handle's value) until a moment. The caller, which knows whether
+/// the field with the focus takes a password, keeps it open while it is
+/// sure; a gate that ran out, or that names another window than the one in
+/// front, holds nothing. Read by the Windows hook only; macOS protects
+/// secure fields itself.
+#[derive(Debug, Default)]
+pub struct SluiceGate {
+    open: Mutex<Option<(isize, Instant)>>,
+}
+
+impl SluiceGate {
+    /// Allow holding for keys typed while `window` is in front, until
+    /// `until`.
+    pub fn allow_until(&self, window: isize, until: Instant) {
+        if let Ok(mut open) = self.open.lock() {
+            *open = Some((window, until));
+        }
+    }
+
+    /// Hold nothing new from now on.
+    pub fn shut(&self) {
+        if let Ok(mut open) = self.open.lock() {
+            *open = None;
+        }
+    }
+
+    /// Whether a fresh press typed while `front` is in front may be held at
+    /// `now`. In doubt (no window, a poisoned lock), no.
+    pub fn allows(&self, front: Option<isize>, now: Instant) -> bool {
+        let Some(front) = front else {
+            return false;
+        };
+        self.open
+            .lock()
+            .is_ok_and(|open| open.is_some_and(|(window, until)| window == front && now < until))
+    }
 }
 
 /// What a command key or a mouse click does while keys are held.
@@ -258,6 +310,9 @@ enum Gate {
 
 #[derive(Debug)]
 struct Held<E> {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    /// The key it is of, as the backend counts keys.
+    key: u32,
     part: PressPart,
     event: E,
 }
@@ -301,6 +356,8 @@ impl<E> Sluice<E> {
     /// Mark the queue's end: what is held now goes out first with
     /// [`Sluice::open_to_mark`], what is typed from now on stays. The first
     /// mark of a closing wins; a mark while open is ignored.
+    // Windows has no mark: what is typed follows all the caller inserts.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub(crate) fn mark(&mut self) {
         let closed = matches!(
             self.gate,
@@ -349,12 +406,71 @@ impl<E> Sluice<E> {
     }
 
     /// How many held events came before the mark (none without one).
+    // Windows has no mark: what is typed follows all the caller inserts.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub(crate) fn held_before_mark(&self) -> usize {
         Self::before_mark(self.mark, self.queue.len())
     }
 
+    // Windows has no mark: what is typed follows all the caller inserts.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     fn before_mark(mark: Option<usize>, held: usize) -> usize {
         mark.map_or(0, |at| at.min(held))
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    /// Whether a press of `key_id` is held now (its key-up will be held).
+    pub(crate) fn holds_press(&self, key_id: u32) -> bool {
+        self.held_presses.contains(&key_id)
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    /// Whether the sluice holds fresh presses now (closed, or draining).
+    pub(crate) fn is_holding(&self) -> bool {
+        !matches!(self.gate, Gate::Open)
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    /// Put a press and its release of the backend's own making behind what
+    /// is held (a closed or draining sluice only); they go out with it.
+    pub(crate) fn hold_extra(&mut self, key_id: u32, down: E, up: E) {
+        if self.is_holding() {
+            self.queue.push(Held {
+                key: key_id,
+                part: PressPart::Down,
+                event: down,
+            });
+            self.queue.push(Held {
+                key: key_id,
+                part: PressPart::Up,
+                event: up,
+            });
+        }
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    /// The backend can no longer hear the key-ups of the presses held (the
+    /// input went to another desktop): each held press gets its key-up now,
+    /// made from its key-down by `up_of`, so it never comes out down
+    /// without it. What is heard of those keys later passes.
+    pub(crate) fn end_held_presses(&mut self, up_of: impl Fn(&E) -> E) {
+        let mut ended: Vec<u32> = self.held_presses.drain().collect();
+        ended.sort_unstable();
+        for key in ended {
+            let down = self
+                .queue
+                .iter()
+                .rev()
+                .find(|h| h.key == key && h.part != PressPart::Up)
+                .map(|h| up_of(&h.event));
+            if let Some(up) = down {
+                self.queue.push(Held {
+                    key,
+                    part: PressPart::Up,
+                    event: up,
+                });
+            }
+        }
     }
 
     /// The caller is still at work: a closed sluice counts its hold time
@@ -458,7 +574,11 @@ impl<E> Sluice<E> {
             Gate::Draining { .. } => true,
         };
         let hold = |s: &mut Self, event: E| {
-            s.queue.push(Held { part, event });
+            s.queue.push(Held {
+                key: key_id,
+                part,
+                event,
+            });
             SluiceOutcome {
                 release: Vec::new(),
                 verdict: Verdict::Hold,
@@ -617,6 +737,52 @@ impl<E> Sluice<E> {
     pub(crate) fn forget(&mut self) -> Vec<Replay<E>> {
         self.gate = Gate::Open;
         self.take_all()
+    }
+}
+
+/// What a backend lets out of the sluice, in order, kept while nothing
+/// it can reach is in front (Windows: a window of higher rights, another
+/// desktop), so nothing is sent where it would be lost.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct Outbox<T> {
+    waiting: Mutex<Vec<T>>,
+}
+
+impl<T> Default for Outbox<T> {
+    fn default() -> Self {
+        Self {
+            waiting: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl<T> Outbox<T> {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    /// Puts `events` behind what waits and, where `reaches` says a replay
+    /// reaches the window in front now, hands everything to `send`, under
+    /// the lock, so two senders never interleave.
+    pub(crate) fn send(
+        &self,
+        events: Vec<T>,
+        reaches: impl FnOnce() -> bool,
+        send: impl FnOnce(Vec<T>),
+    ) {
+        let mut waiting = self
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        waiting.extend(events);
+        if waiting.is_empty() || !reaches() {
+            return;
+        }
+        send(std::mem::take(&mut *waiting));
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    /// How many events wait.
+    pub(crate) fn waiting(&self) -> usize {
+        self.waiting.lock().map_or(0, |w| w.len())
     }
 }
 
@@ -1072,5 +1238,106 @@ mod tests {
         assert_eq!(s.forget(), vec![Replay::Down("a")]);
         assert_eq!(s.state(), SluiceState::Open);
         assert_eq!(s.next_deadline(), None);
+    }
+
+    // --- Windows' parts, which run on every system ---
+
+    #[test]
+    fn a_gate_allows_only_its_window_and_only_until_its_time() {
+        let gate = SluiceGate::default();
+        let now = t0();
+        assert!(!gate.allows(Some(7), now), "shut out of the box");
+        gate.allow_until(7, now + Duration::from_millis(300));
+        assert!(gate.allows(Some(7), now));
+        assert!(!gate.allows(Some(8), now), "another window");
+        assert!(!gate.allows(None, now), "no window in front");
+        assert!(!gate.allows(Some(7), now + Duration::from_millis(300)));
+        gate.allow_until(7, now + Duration::from_secs(1));
+        gate.shut();
+        assert!(!gate.allows(Some(7), now));
+    }
+
+    #[test]
+    fn presses_whose_key_ups_cant_be_heard_get_them_now() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "shift", now);
+        key(&mut s, 2, Down, "a", now);
+        key(&mut s, 2, Up, "a^", now);
+        key(&mut s, 3, Down, "b", now);
+        key(&mut s, 3, Repeat, "b+", now);
+        s.end_held_presses(|down| match *down {
+            "shift" => "shift^",
+            "b" | "b+" => "b^",
+            _ => "?",
+        });
+        // The key-ups heard later are no longer the sluice's.
+        assert_eq!(
+            key(&mut s, 1, Up, "shift^", now).verdict,
+            Verdict::Untouched
+        );
+        assert_eq!(key(&mut s, 3, Up, "b^", now).verdict, Verdict::Untouched);
+        let out = plain(s.open(Release::Replay, now));
+        assert_eq!(
+            out,
+            vec![
+                Replay::Down("shift"),
+                Replay::Down("a"),
+                Replay::Up("a^"),
+                Replay::Down("b"),
+                Replay::RepeatAsPress("b+"),
+                Replay::Up("shift^"),
+                Replay::Up("b^"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_extra_press_goes_behind_what_is_held_and_only_while_holding() {
+        let mut s = sluice();
+        let now = t0();
+        s.hold_extra(9, "mask", "mask^");
+        assert_eq!(s.state(), SluiceState::Open, "nothing held while open");
+        s.close(now);
+        key(&mut s, 1, Down, "alt", now);
+        assert!(s.holds_press(1));
+        assert!(!s.holds_press(9));
+        s.hold_extra(9, "mask", "mask^");
+        key(&mut s, 1, Up, "alt^", now);
+        assert_eq!(
+            plain(s.open(Release::Replay, now)),
+            vec![
+                Replay::Down("alt"),
+                Replay::Down("mask"),
+                Replay::Up("mask^"),
+                Replay::Up("alt^"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_outbox_keeps_events_while_nothing_reachable_is_in_front() {
+        let outbox: Outbox<u32> = Outbox::default();
+        let sent = std::cell::RefCell::new(Vec::new());
+        outbox.send(vec![1, 2], || false, |e| sent.borrow_mut().extend(e));
+        assert_eq!(outbox.waiting(), 2);
+        assert!(sent.borrow().is_empty());
+        outbox.send(vec![3], || false, |e| sent.borrow_mut().extend(e));
+        outbox.send(Vec::new(), || true, |e| sent.borrow_mut().extend(e));
+        assert_eq!(*sent.borrow(), vec![1, 2, 3], "in order, once it reaches");
+        assert_eq!(outbox.waiting(), 0);
+        outbox.send(vec![4], || true, |e| sent.borrow_mut().extend(e));
+        assert_eq!(*sent.borrow(), vec![1, 2, 3, 4]);
+        let mut asked = false;
+        outbox.send(
+            Vec::new(),
+            || {
+                asked = true;
+                true
+            },
+            |_| panic!("nothing to send"),
+        );
+        assert!(!asked, "nothing waiting, nothing asked");
     }
 }

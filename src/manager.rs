@@ -428,12 +428,12 @@ impl HotkeyManager {
         }
     }
 
-    /// The sluice (an experiment, macOS only, blocking managers): from
+    /// The sluice (macOS and Windows, blocking managers): from
     /// closing on, every key press no hotkey claims is held back, and
     /// [`HotkeyManager::open_sluice`] lets it out later in the order typed.
     fn sluice(&self) -> Result<&Arc<dyn SluiceControl>> {
         self.sluice.as_ref().ok_or_else(|| {
-            Error::Platform("the sluice needs a blocking manager on macOS".to_string())
+            Error::Platform("the sluice needs a blocking manager on macOS or Windows".to_string())
         })
     }
 
@@ -506,6 +506,13 @@ impl HotkeyManager {
     pub fn set_sluice_switch_keys(&self, hotkeys: &[Hotkey]) -> Result<()> {
         self.sluice()?.set_switch_keys(hotkeys);
         Ok(())
+    }
+
+    /// The sluice's gate: on Windows a fresh key press is held only while
+    /// the caller keeps it open for the window in front (see
+    /// [`crate::SluiceGate`]); macOS doesn't read it.
+    pub fn sluice_gate(&self) -> Result<Arc<crate::SluiceGate>> {
+        Ok(self.sluice()?.gate())
     }
 
     pub fn set_sluice_trigger(&self, id: HotkeyId, on: bool) -> Result<()> {

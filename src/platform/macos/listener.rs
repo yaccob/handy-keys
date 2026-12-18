@@ -565,6 +565,10 @@ impl SluiceControl for MacSluiceControl {
             s.extend(hotkeys.iter().copied());
         }
     }
+
+    fn gate(&self) -> Arc<crate::sluice::SluiceGate> {
+        Arc::clone(&self.0.gate)
+    }
 }
 
 /// Post events the sluice lets out from outside the tap callback, at the

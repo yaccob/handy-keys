@@ -21,10 +21,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     MsgWaitForMultipleObjects, PeekMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PM_REMOVE,
-    QS_ALLINPUT, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_POWERBROADCAST, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG,
+    MSLLHOOKSTRUCT, PM_REMOVE, QS_ALLINPUT, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSW,
 };
 
 use crate::error::Result;
@@ -40,19 +41,24 @@ use crate::tap_through::{
 use crate::types::{Key, KeyEvent, Modifiers};
 
 use super::keycode::{is_altgr_phantom_ctrl, map_key, vk_to_modifier};
+use super::sluice::{
+    self as win_sluice, click_input, hold_menu_mask, key_of, kind_of, send_click, up_of, Looks,
+    WinSluice, WinSluiceArc, WinSluiceControl, PHANTOM_CTRL_ID,
+};
+use crate::sluice::{KeyKind, SluiceControl, Verdict};
 
 /// dwExtraInfo marker stamped on the key events sent on for a tapped
 /// tap-through key, so the keyboard hook passes them through untouched
 /// ("HKTT" in ASCII).
-const REPLAY_EXTRA_INFO: usize = 0x484B_5454;
+pub(super) const REPLAY_EXTRA_INFO: usize = 0x484B_5454;
 
 /// A held-back key event, as needed to send it again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HeldKey {
-    vk: u16,
-    scan: u32,
-    extended: bool,
-    is_key_down: bool,
+pub(crate) struct HeldKey {
+    pub vk: u16,
+    pub scan: u32,
+    pub extended: bool,
+    pub is_key_down: bool,
 }
 
 /// The hook's part of tap-through hotkeys.
@@ -277,6 +283,21 @@ struct HookContext {
     heard_in: Option<isize>,
     /// Key events to send on after the hook returns (outside the borrow).
     replay: Vec<HeldKey>,
+    /// The sluice, when the listener applies tap-through hotkeys.
+    sluice: Option<WinSluiceArc>,
+    /// Modifier keys whose press the sluice holds: like a swallowed one,
+    /// it never reached the async key state, so reconciliation counts it as
+    /// held, or a hotkey of the caller pressed with it wouldn't match.
+    sluiced_modifiers: Modifiers,
+    /// Modifier keys (and AltGr's phantom Ctrl) down, to tell an
+    /// autorepeat from a fresh press for the sluice.
+    down_mods: HashSet<u16>,
+    /// What the sluice lets out, to send after the hook returns, each with
+    /// its `dwExtraInfo`.
+    sluice_out: Vec<(HeldKey, usize)>,
+    /// The hook's last look at whether a replay reaches the window in
+    /// front: that window, when, and the answer.
+    reach_seen: Option<(Option<isize>, Instant, bool)>,
 }
 
 thread_local! {
@@ -419,7 +440,10 @@ fn reconcile_modifiers(ctx: &mut HookContext) {
     // user still holds it; that is our own doing, not a missed release.
     for event in release_events(
         ctx.current_modifiers,
-        stale_modifiers(ctx.current_modifiers, physical | ctx.swallowed_modifiers),
+        stale_modifiers(
+            ctx.current_modifiers,
+            physical | ctx.swallowed_modifiers | ctx.sluiced_modifiers,
+        ),
     ) {
         ctx.current_modifiers = event.modifiers;
         let _ = ctx.event_sender.send(event);
@@ -444,6 +468,7 @@ fn reconcile_modifiers_in_context() {
             // the hook's sight (secure desktop, suspend). Nothing vouches
             // for it being held any more, so trust the system alone here.
             ctx.swallowed_modifiers = Modifiers::empty();
+            ctx.sluiced_modifiers = Modifiers::empty();
             reconcile_modifiers(ctx);
             end_unheard_presses(ctx);
             ctx.desktop_away = true;
@@ -463,6 +488,12 @@ fn end_unheard_presses(ctx: &mut HookContext) {
         ctx.ended.insert(vk);
         let _ = ctx.event_sender.send(event);
     }
+    // What the sluice holds gets its key-ups now: the hook may never hear
+    // them, and a key must not come out down without its release.
+    if let Some(mut state) = ctx.sluice.as_ref().and_then(|s| s.lock()) {
+        state.end_held_presses(up_of);
+    }
+    ctx.sluiced_modifiers = Modifiers::empty();
 }
 
 /// The hook hears our desktop again after another one had the input: every
@@ -553,7 +584,7 @@ fn hook_hears(heard_in: Option<isize>) -> Hearing {
 }
 
 /// The window in front, by its handle's value; `None` where there is none.
-fn front_window() -> Option<isize> {
+pub(super) fn front_window() -> Option<isize> {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     // SAFETY: no arguments; a null handle means no window in front.
     let window = unsafe { GetForegroundWindow() };
@@ -565,7 +596,7 @@ fn front_window() -> Option<isize> {
 /// message ([`hearing_probe`]) posted to it fails with access denied. It
 /// refuses our hook its keys by the same rule. Any other failure (a window
 /// gone since) and a probe that couldn't be registered say nothing.
-fn refuses_our_messages(window: isize) -> bool {
+pub(super) fn refuses_our_messages(window: isize) -> bool {
     use windows::Win32::Foundation::{E_ACCESSDENIED, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
     let Some(probe) = hearing_probe() else {
@@ -602,7 +633,7 @@ fn hearing_probe() -> Option<u32> {
 
 /// Whether the desktop that gets the input is this thread's. One that can't
 /// be opened (the secure desktop) isn't.
-fn on_input_desktop() -> bool {
+pub(super) fn on_input_desktop() -> bool {
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
         DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, UOI_NAME,
@@ -649,7 +680,7 @@ fn on_input_desktop() -> bool {
 
 /// What the process of the window in front says of its integrity level,
 /// against ours.
-fn front_rights() -> FrontRights {
+pub(super) fn front_rights() -> FrontRights {
     use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED};
     use windows::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -844,6 +875,8 @@ pub(crate) struct WindowsListenerState {
     pub thread_handle: Option<JoinHandle<()>>,
     pub running: Arc<AtomicBool>,
     pub blocking_hotkeys: Option<BlockingHotkeys>,
+    /// The sluice, when the listener applies tap-through hotkeys.
+    pub sluice: Option<Arc<dyn SluiceControl>>,
 }
 
 /// Spawn a Windows low-level keyboard hook listener
@@ -869,6 +902,22 @@ pub(crate) fn spawn(
         }
     });
 
+    // The sluice comes with the tap-through state: both need a blocking
+    // hook. A 32-bit build has no room for its marks and goes without.
+    let sluice: Option<WinSluiceArc> = tap_through
+        .as_ref()
+        .filter(|_| win_sluice::has_room_for_tag())
+        .map(|_| {
+            let shared = WinSluice::new(Looks::SYSTEM);
+            let watched = Arc::clone(&shared);
+            let watching = Arc::clone(&running);
+            thread::spawn(move || win_sluice::run_watcher(watched, watching));
+            shared
+        });
+    let control: Option<Arc<dyn SluiceControl>> = sluice
+        .as_ref()
+        .map(|s| Arc::new(WinSluiceControl(Arc::clone(s))) as Arc<dyn SluiceControl>);
+
     let handle = thread::spawn(move || {
         // Initialize thread-local hook context
         HOOK_CONTEXT.with(|ctx| {
@@ -887,6 +936,11 @@ pub(crate) fn spawn(
                 desktop_away: false,
                 heard_in: None,
                 replay: Vec::new(),
+                sluice,
+                sluiced_modifiers: Modifiers::empty(),
+                down_mods: HashSet::new(),
+                sluice_out: Vec::new(),
+                reach_seen: None,
             });
         });
 
@@ -995,6 +1049,7 @@ pub(crate) fn spawn(
         thread_handle: Some(handle),
         running,
         blocking_hotkeys,
+        sluice: control,
     })
 }
 
@@ -1024,6 +1079,18 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             let is_extended = (kb_struct.flags.0 & LLKHF_EXTENDED.0) != 0;
 
             let is_key_down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            // Injected by a program (DanyWhere's own paste, an on-screen
+            // keyboard, a Unicode character's VK_PACKET): the sluice holds
+            // it only where its config holds the caller's own events, since
+            // Windows doesn't say which program sent it.
+            let injected = (kb_struct.flags.0 & LLKHF_INJECTED.0) != 0;
+
+            // What the sluice let out from outside the hook: never judged
+            // again; the last of a replay ends its draining.
+            if let Some(seq) = win_sluice::seq_of(kb_struct.dwExtraInfo) {
+                sluice_replayed(ctx, seq);
+                return;
+            }
 
             // Our own injected menu mask: pass it through untouched. It
             // exists solely for the shell's benefit and must not update
@@ -1052,6 +1119,10 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             // only. The event is still passed down the hook chain.
             if is_altgr_phantom_ctrl(vk_code, scan_code) {
                 ctx.altgr_phantom_ctrl = is_key_down;
+                // The sluice holds it with its Right Alt, in order, so the
+                // two come out as AltGr together.
+                let part = press_part(&mut ctx.down_mods, PHANTOM_DOWN, is_key_down);
+                should_block = sluice_key(ctx, PHANTOM_CTRL_ID, part, None, this_key, injected);
                 return;
             }
 
@@ -1090,6 +1161,21 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                     is_key_down,
                     completes_hotkey,
                 );
+
+                // Windows' modifiers are events of their own: the sluice
+                // holds them in order with the keys, or a held key would
+                // come out without its Shift.
+                let part = press_part(&mut ctx.down_mods, vk_code, is_key_down);
+                if !should_block && flushed.is_none() {
+                    should_block =
+                        sluice_key(ctx, u32::from(vk_code), part, None, this_key, injected);
+                    if should_block && is_key_down {
+                        ctx.sluiced_modifiers |= modifier;
+                    }
+                }
+                if !is_key_down {
+                    ctx.sluiced_modifiers &= !modifier;
+                }
 
                 if changed {
                     // A blocked modifier press (the Shift of a Win+Shift
@@ -1149,6 +1235,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                         Some(o) => (o.flush, o.current),
                         None => (None, Current::Undecided),
                     };
+                    let tap_flushed = flushed.is_some();
                     // Regular key event: its press decides.
                     should_block = match current {
                         Current::Block => true,
@@ -1171,6 +1258,25 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                         }
                     }
 
+                    // A hotkey of the caller may close the sluice; any other
+                    // key no hotkey claimed is the sluice's to judge.
+                    if current == Current::Undecided {
+                        if should_block {
+                            if part == PressPart::Down && !injected {
+                                close_sluice_on_trigger(ctx, key);
+                            }
+                        } else if !tap_flushed {
+                            should_block = sluice_key(
+                                ctx,
+                                u32::from(vk_code),
+                                part,
+                                Some(key),
+                                this_key,
+                                injected,
+                            );
+                        }
+                    }
+
                     // The shell can no longer see the key we are about to
                     // swallow; without a substitute, releasing Win/Alt would
                     // read as a lone tap and open the Start menu (#917).
@@ -1186,6 +1292,12 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                         is_key_down,
                         changed_modifier: None,
                     });
+                } else {
+                    // A key no name is known for (an IME's, a vendor's): the
+                    // sluice holds it all the same, so it keeps its place.
+                    let part = press_part(&mut ctx.down_keys, vk_code, is_key_down);
+                    should_block =
+                        sluice_key(ctx, u32::from(vk_code), part, None, this_key, injected);
                 }
             }
         }
@@ -1204,6 +1316,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             .unwrap_or_default()
     });
     send_replay(&replay);
+    let_sluice_out();
 
     if should_block {
         // Return non-zero to block the event from propagating
@@ -1212,6 +1325,131 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         // Pass to next hook in chain
         CallNextHookEx(None, code, wparam, lparam)
     }
+}
+
+/// The phantom Ctrl's own entry among [`HookContext::down_mods`].
+const PHANTOM_DOWN: u16 = 0x8000 | 0xA2;
+
+/// Sends what the sluice let out during this hook call, outside the
+/// HOOK_CONTEXT borrow (the events re-enter the hook, marked).
+fn let_sluice_out() {
+    let out = HOOK_CONTEXT.with(|cell| {
+        cell.borrow_mut().as_mut().and_then(|ctx| {
+            let out = std::mem::take(&mut ctx.sluice_out);
+            ctx.sluice.clone().map(|sl| (sl, out))
+        })
+    });
+    if let Some((sluice, out)) = out {
+        if !out.is_empty() {
+            sluice.let_out(out);
+        }
+    }
+}
+
+/// A key event no hotkey claimed, judged by the sluice: whether to block
+/// the original. What the sluice lets out ahead of it, and the event itself
+/// where it must follow that, go to [`HookContext::sluice_out`]. A fresh
+/// press is held only where the sluice may hold for the window in front
+/// ([`WinSluice::may_hold`]); in doubt it passes. An `injected` event
+/// passes unless [`crate::SluiceConfig::hold_own_events`] says otherwise.
+fn sluice_key(
+    ctx: &mut HookContext,
+    key_id: u32,
+    part: PressPart,
+    key: Option<Key>,
+    this_key: HeldKey,
+    injected: bool,
+) -> bool {
+    let Some(sluice) = ctx.sluice.clone() else {
+        return false;
+    };
+    let Some(mut state) = sluice.lock() else {
+        return false;
+    };
+    if !state.is_holding() || (injected && !state.config().hold_own_events) {
+        return false;
+    }
+    let now = Instant::now();
+    let kind = kind_of(&sluice.shared, part, ctx.current_modifiers, key);
+    if part == PressPart::Down
+        && matches!(kind, KeyKind::Plain | KeyKind::Command)
+        && !sluice.may_hold(&mut ctx.reach_seen, now)
+    {
+        return false;
+    }
+    let out = state.on_key(key_id, part, kind, now, || this_key);
+    drop(state);
+    sluice.shared.wake.notify_all();
+    ctx.sluice_out.extend(
+        out.release
+            .into_iter()
+            .map(|r| (key_of(r), REPLAY_EXTRA_INFO)),
+    );
+    match out.verdict {
+        Verdict::Hold => true,
+        Verdict::PassAfter => {
+            // It follows what just went out, as a copy.
+            ctx.sluice_out.push((this_key, REPLAY_EXTRA_INFO));
+            true
+        }
+        Verdict::Untouched => false,
+    }
+}
+
+/// A blocking hotkey's key-down: closes the sluice if it is a trigger, and
+/// where the sluice holds an Alt or Win press, puts a menu mask behind it.
+fn close_sluice_on_trigger(ctx: &mut HookContext, key: Key) {
+    let Some(sluice) = ctx.sluice.clone() else {
+        return;
+    };
+    let trigger = sluice.shared.is_trigger(ctx.current_modifiers, Some(key));
+    if let Some(mut state) = sluice.lock() {
+        hold_menu_mask(&mut state, MENU_MASK_VK);
+        if trigger {
+            state.close(Instant::now());
+        }
+    }
+    if trigger {
+        sluice.shared.wake.notify_all();
+    }
+}
+
+/// A replayed event numbered `seq` came back through the hook: what was
+/// typed while it was on its way follows it.
+fn sluice_replayed(ctx: &mut HookContext, seq: u32) {
+    let Some(sluice) = ctx.sluice.clone() else {
+        return;
+    };
+    let rest = sluice
+        .lock()
+        .map(|mut s| s.on_replayed(seq))
+        .unwrap_or_default();
+    ctx.sluice_out
+        .extend(rest.into_iter().map(|r| (key_of(r), REPLAY_EXTRA_INFO)));
+}
+
+/// A mouse button went down while the sluice holds: where its policy says
+/// so and a replay reaches the window in front, the held keys go out first
+/// and the click follows them as a copy (returned); else nothing changes.
+fn sluice_click(ctx: &mut HookContext, button: Key, x_button: u32) -> Option<INPUT> {
+    let sluice = ctx.sluice.clone()?;
+    let input = click_input(button, x_button)?;
+    let mut state = sluice.lock()?;
+    if !state.is_holding() {
+        return None;
+    }
+    if !(sluice.looks.reaches)((sluice.looks.front)()) {
+        // The keys keep waiting; the click goes where it goes.
+        return None;
+    }
+    let out = state.on_click();
+    drop(state);
+    if out.is_empty() {
+        return None;
+    }
+    ctx.sluice_out
+        .extend(out.into_iter().map(|r| (key_of(r), REPLAY_EXTRA_INFO)));
+    Some(input)
 }
 
 /// Low-level mouse hook callback
@@ -1239,8 +1477,14 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         return CallNextHookEx(None, code, wparam, lparam);
     }
 
+    // A click the sluice sent on behind the keys it let out: judged already.
+    if (*(lparam.0 as *const MSLLHOOKSTRUCT)).dwExtraInfo == REPLAY_EXTRA_INFO {
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+
     let mut should_block = false;
     let mut needs_mask = false;
+    let mut click_copy = None;
 
     // Process the mouse event
     HOOK_CONTEXT.with(|ctx_cell| {
@@ -1292,12 +1536,24 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                 let (block, mask) = button_event(ctx, key, is_down);
                 should_block = block;
                 needs_mask = mask;
+                // A click the person makes while keys are held: they go
+                // out first, to the window they were typed in.
+                let injected = mouse_struct.flags & 0x1 != 0;
+                if is_down && !should_block && !injected {
+                    let x_button = (mouse_struct.mouseData >> 16) & 0xFFFF;
+                    click_copy = sluice_click(ctx, key, x_button);
+                    should_block = click_copy.is_some();
+                }
             }
         }
     });
 
     if needs_mask {
         send_menu_mask();
+    }
+    let_sluice_out();
+    if let Some(click) = click_copy {
+        send_click(click);
     }
 
     if should_block {
@@ -1730,6 +1986,11 @@ mod tests {
             desktop_away: false,
             heard_in: None,
             replay: Vec::new(),
+            sluice: None,
+            sluiced_modifiers: Modifiers::empty(),
+            down_mods: HashSet::new(),
+            sluice_out: Vec::new(),
+            reach_seen: None,
         };
         reconcile_modifiers(&mut ctx);
         assert_eq!(ctx.current_modifiers, Modifiers::empty());
@@ -1763,6 +2024,11 @@ mod tests {
             desktop_away: false,
             heard_in: None,
             replay: Vec::new(),
+            sluice: None,
+            sluiced_modifiers: Modifiers::empty(),
+            down_mods: HashSet::new(),
+            sluice_out: Vec::new(),
+            reach_seen: None,
         };
         reconcile_modifiers(&mut ctx);
         assert_eq!(ctx.current_modifiers, Modifiers::OPT_LEFT);
@@ -1790,6 +2056,11 @@ mod tests {
             desktop_away: false,
             heard_in: None,
             replay: Vec::new(),
+            sluice: None,
+            sluiced_modifiers: Modifiers::empty(),
+            down_mods: HashSet::new(),
+            sluice_out: Vec::new(),
+            reach_seen: None,
         };
         reconcile_modifiers(&mut ctx);
         assert_eq!(ctx.current_modifiers, Modifiers::OPT_LEFT);
@@ -1819,6 +2090,11 @@ mod tests {
                 desktop_away: false,
                 heard_in: None,
                 replay: Vec::new(),
+                sluice: None,
+                sluiced_modifiers: Modifiers::empty(),
+                down_mods: HashSet::new(),
+                sluice_out: Vec::new(),
+                reach_seen: None,
             });
         });
         reconcile_modifiers_in_context();
@@ -1853,6 +2129,11 @@ mod tests {
             desktop_away: false,
             heard_in: None,
             replay: Vec::new(),
+            sluice: None,
+            sluiced_modifiers: Modifiers::empty(),
+            down_mods: HashSet::new(),
+            sluice_out: Vec::new(),
+            reach_seen: None,
         };
         (ctx, rx)
     }
@@ -2076,3 +2357,7 @@ mod tap_through_tests {
         assert_ne!(REPLAY_EXTRA_INFO, MENU_MASK_EXTRA_INFO);
     }
 }
+
+#[cfg(test)]
+#[path = "sluice_tests.rs"]
+mod sluice_tests;

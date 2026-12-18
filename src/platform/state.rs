@@ -401,6 +401,28 @@ pub fn forget_ended_keys_read_up(
     });
 }
 
+/// Whether a key the sluice holds now can be sent on later to the window in
+/// front (Windows): `SendInput` reaches no other desktop (UAC's secure
+/// desktop, the lock screen) and no window of a program above ours (UIPI
+/// drops it without a word), so the sluice holds nothing there and lets
+/// nothing out into it. Where the levels can't be read, the window's
+/// answer to our message decides; no window in front, no.
+#[cfg(any(target_os = "windows", test))]
+pub fn replay_reaches(
+    on_input_desktop: bool,
+    front: Option<isize>,
+    rights: FrontRights,
+    messages_refused: impl FnOnce() -> bool,
+) -> bool {
+    if !on_input_desktop || front.is_none() {
+        return false;
+    }
+    match rights {
+        FrontRights::Levels { ours, theirs } => theirs <= ours,
+        FrontRights::Refused | FrontRights::Unknown => !messages_refused(),
+    }
+}
+
 #[cfg(test)]
 mod hearing_tests {
     use super::*;
@@ -418,6 +440,37 @@ mod hearing_tests {
 
     fn never_asked() -> bool {
         panic!("the window's messages need not be asked")
+    }
+
+    // --- Where the sluice's replay reaches (Windows) ---
+
+    #[test]
+    fn a_replay_reaches_an_ordinary_window_on_our_desktop() {
+        assert!(replay_reaches(true, FRONT, ORDINARY, never_asked));
+        let lower = FrontRights::Levels {
+            ours: 0x2000,
+            theirs: 0x1000,
+        };
+        assert!(replay_reaches(true, FRONT, lower, never_asked));
+    }
+
+    #[test]
+    fn a_replay_never_reaches_an_administrators_window() {
+        assert!(!replay_reaches(true, FRONT, ADMIN, never_asked));
+    }
+
+    #[test]
+    fn a_replay_never_reaches_another_desktop_or_no_window() {
+        assert!(!replay_reaches(false, FRONT, ORDINARY, never_asked));
+        assert!(!replay_reaches(true, None, ORDINARY, never_asked));
+    }
+
+    #[test]
+    fn where_rights_cant_be_read_the_windows_answer_decides() {
+        for rights in [FrontRights::Refused, FrontRights::Unknown] {
+            assert!(replay_reaches(true, FRONT, rights, || false), "{rights:?}");
+            assert!(!replay_reaches(true, FRONT, rights, || true), "{rights:?}");
+        }
     }
 
     #[test]
