@@ -145,7 +145,9 @@ mod types;
 pub use error::{Error, Result};
 pub use listener::{BlockingHotkeys, KeyboardListener};
 pub use manager::HotkeyManager;
-pub use sluice::{Interrupt, Release, SluiceConfig, SluiceGate, SluiceState, LINUX_WINDOW};
+pub use sluice::{
+    GateVerdict, Interrupt, Release, SluiceConfig, SluiceGate, SluiceState, LINUX_WINDOW,
+};
 pub use types::{Hotkey, HotkeyEvent, HotkeyId, HotkeyState, Key, KeyEvent, Modifiers};
 
 #[cfg(target_os = "macos")]

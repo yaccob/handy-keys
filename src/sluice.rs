@@ -163,6 +163,33 @@ impl SluiceGate {
         }
     }
 
+    /// Where a look begins: [`SluiceGate::allow_since`] with it opens the
+    /// gate only where nothing shut it or let it run out since.
+    pub fn ticket(&self) -> u64 {
+        0
+    }
+
+    /// [`SluiceGate::allow_until`] for a look that began at `ticket`;
+    /// whether it opened.
+    pub fn allow_since(&self, _ticket: u64, window: isize, until: Instant) -> bool {
+        self.allow_until(window, until);
+        true
+    }
+
+    /// The gate runs out now for the window it is open for: a fresh press
+    /// there lets out what is held first ([`GateVerdict::LetOutFirst`]).
+    pub fn expire(&self) {}
+
+    /// What becomes of a fresh press typed while `front` is in front at
+    /// `now`.
+    pub fn verdict(&self, front: Option<isize>, now: Instant) -> GateVerdict {
+        if self.allows(front, now) {
+            GateVerdict::Hold
+        } else {
+            GateVerdict::Pass
+        }
+    }
+
     /// Whether a fresh press typed while `front` is in front may be held at
     /// `now`. In doubt (no window, a poisoned lock), no.
     pub fn allows(&self, front: Option<isize>, now: Instant) -> bool {
@@ -173,6 +200,18 @@ impl SluiceGate {
             .lock()
             .is_ok_and(|open| open.is_some_and(|(window, until)| window == front && now < until))
     }
+}
+
+/// What a gate says of a fresh press ([`SluiceGate::verdict`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateVerdict {
+    /// Hold it.
+    Hold,
+    /// It goes on at once; what is held keeps waiting.
+    Pass,
+    /// What is held goes out first, then it, so nothing typed overtakes
+    /// what was typed before it.
+    LetOutFirst,
 }
 
 /// What a command key or a mouse click does while keys are held.
@@ -817,6 +856,69 @@ impl<T> Outbox<T> {
 mod tests {
     use super::*;
     use PressPart::{Down, Repeat, Up};
+
+    #[test]
+    fn a_gate_tells_a_late_answer_from_a_known_reason() {
+        let now = Instant::now();
+        let gate = SluiceGate::default();
+        assert_eq!(
+            gate.verdict(Some(LINUX_WINDOW), now),
+            GateVerdict::Pass,
+            "never opened"
+        );
+        gate.allow_until(7, now + Duration::from_secs(1));
+        assert_eq!(gate.verdict(Some(7), now), GateVerdict::Hold);
+        assert_eq!(
+            gate.verdict(Some(8), now),
+            GateVerdict::Pass,
+            "another window"
+        );
+        assert_eq!(gate.verdict(None, now), GateVerdict::Pass);
+        assert_eq!(
+            gate.verdict(Some(7), now + Duration::from_secs(1)),
+            GateVerdict::LetOutFirst,
+            "ran out without a word: the same window, only late"
+        );
+        assert_eq!(
+            gate.verdict(Some(8), now + Duration::from_secs(1)),
+            GateVerdict::Pass
+        );
+        gate.shut();
+        assert_eq!(
+            gate.verdict(Some(7), now),
+            GateVerdict::Pass,
+            "shut for a reason"
+        );
+    }
+
+    #[test]
+    fn a_look_begun_before_the_gate_was_shut_or_ran_out_opens_nothing() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let gate = SluiceGate::default();
+        let ticket = gate.ticket();
+        assert!(gate.allow_since(ticket, 7, later));
+        assert_eq!(gate.verdict(Some(7), now), GateVerdict::Hold);
+        let ticket = gate.ticket();
+        gate.shut();
+        assert!(
+            !gate.allow_since(ticket, 7, later),
+            "the focus moved meanwhile"
+        );
+        assert_eq!(gate.verdict(Some(7), now), GateVerdict::Pass);
+        assert!(gate.allow_since(gate.ticket(), 7, later));
+        let ticket = gate.ticket();
+        gate.expire();
+        assert_eq!(
+            gate.verdict(Some(7), Instant::now()),
+            GateVerdict::LetOutFirst
+        );
+        assert!(!gate.allow_since(ticket, 7, later));
+        assert_eq!(
+            gate.verdict(Some(7), Instant::now()),
+            GateVerdict::LetOutFirst
+        );
+    }
 
     fn sluice() -> Sluice<&'static str> {
         Sluice::new(SluiceConfig::default())

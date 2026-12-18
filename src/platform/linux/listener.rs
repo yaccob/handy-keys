@@ -791,7 +791,7 @@ fn run_loop(
         if !dead.is_empty() {
             for i in dead.into_iter().rev() {
                 let device = devices.remove(i);
-                state.forwarded.remove(&device.path);
+                forget_device(&mut state, &device.path);
                 // Dropping the device destroys its clone; unregister the
                 // clone's node paths so real hardware reusing them later
                 // is not mistaken for our own output.
@@ -889,6 +889,12 @@ fn flush_held(sluice: &LinuxSluice, now: Instant) -> Vec<Replay<HeldKey>> {
     let mut out = sluice_due(sluice, now);
     out.extend(lock(&sluice.shared.state).flush());
     out
+}
+
+/// A keyboard went away (unplugged, gone at a suspend): its clone goes with
+/// it, and so does what its clone held down.
+fn forget_device(state: &mut LinuxState, path: &Path) {
+    state.forwarded.remove(path);
 }
 
 /// Send held keys on through the clones (see [`held_frames`]).
@@ -2614,19 +2620,110 @@ mod tests {
             vec![on(1, KeyCode::KEY_B, 1), on(1, KeyCode::KEY_B, 0)],
             "only the fresh press went on"
         );
-        // A gate that ran out is shut too.
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(
+            out[2..],
+            [on(1, KeyCode::KEY_A, 1), on(1, KeyCode::KEY_A, 0)]
+        );
+        assert_eq!(still_down(&out), vec![]);
+    }
+
+    #[test]
+    fn a_gate_that_ran_out_without_a_word_lets_out_what_it_holds_before_a_fresh_press() {
+        // No word that the focus moved: the caller's look was only late.
+        // What is held goes out first, and the fresh press after it, so the
+        // keys keep the order they were typed in.
+        let (mut state, sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        tap(&mut state, &mut out, KeyCode::KEY_A);
         control
             .gate()
             .allow_until(crate::sluice::LINUX_WINDOW, Instant::now());
         tap(&mut state, &mut out, KeyCode::KEY_C);
+        assert_eq!(
+            out,
+            vec![
+                on(1, KeyCode::KEY_A, 1),
+                on(1, KeyCode::KEY_A, 0),
+                on(1, KeyCode::KEY_C, 1),
+                on(1, KeyCode::KEY_C, 0),
+            ]
+        );
+        assert_eq!(control.state(), SluiceState::Closed { held: 0 });
+        // A fresh answer holds again.
+        control.gate().allow_until(
+            crate::sluice::LINUX_WINDOW,
+            Instant::now() + Duration::from_secs(600),
+        );
+        tap(&mut state, &mut out, KeyCode::KEY_D);
         assert_eq!(control.state(), SluiceState::Closed { held: 2 });
         control.open(Release::Replay);
         pump(&state, &sluice, &mut out, Instant::now());
-        assert_eq!(
-            out[4..],
-            [on(1, KeyCode::KEY_A, 1), on(1, KeyCode::KEY_A, 0)]
-        );
         assert_eq!(still_down(&out), vec![]);
+    }
+
+    #[test]
+    fn review344_a_gate_that_lapses_between_two_looks_lets_no_key_overtake_what_is_held() {
+        // Review #344: the guard's look ran late (AT-SPI slow, a browser's
+        // deep tree): its last answer ran out before the next came, with no
+        // word that the focus moved. "Hallo" and then Return are typed.
+        let (mut state, sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        tap(&mut state, &mut out, KeyCode::KEY_H);
+        tap(&mut state, &mut out, KeyCode::KEY_A);
+        control
+            .gate()
+            .allow_until(crate::sluice::LINUX_WINDOW, Instant::now());
+        tap(&mut state, &mut out, KeyCode::KEY_ENTER);
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        let downs: Vec<u16> = out
+            .iter()
+            .filter(|(_, _, v)| *v == 1)
+            .map(|(_, c, _)| *c)
+            .collect();
+        assert_eq!(
+            downs,
+            vec![KeyCode::KEY_H.0, KeyCode::KEY_A.0, KeyCode::KEY_ENTER.0],
+            "Return overtook what was typed before it (and the dictated text): {out:?}"
+        );
+    }
+
+    #[test]
+    fn review344_a_held_key_whose_keyboard_came_back_at_the_same_node_leaves_nothing_pressed() {
+        // Review #344 (F3 once more): the press is held, its keyboard goes
+        // away before the key-up (Bluetooth, resume) and comes back at the
+        // same /dev/input/eventN, which the kernel gives the lowest free
+        // minor. The removal is run_loop's (`forget_device`).
+        let (mut state, sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        type_key(&mut state, &mut out, KeyCode::KEY_A, KEY_PRESSED);
+        forget_device(&mut state, &kb(1));
+        state.forwarded.insert(kb(1), Modifiers::empty());
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(still_down(&out), vec![], "a key stays pressed: {out:?}");
+    }
+
+    #[test]
+    fn a_held_key_whose_keyboard_came_back_holds_nothing_of_the_new_one() {
+        // The keyboard comes back with the key still held down on it: the
+        // kernel says so with a fresh press, which is the new keyboard's own.
+        let (mut state, sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        type_key(&mut state, &mut out, KeyCode::KEY_A, KEY_PRESSED);
+        forget_device(&mut state, &kb(1));
+        state.forwarded.insert(kb(1), Modifiers::empty());
+        tap(&mut state, &mut out, KeyCode::KEY_A);
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(still_down(&out), vec![], "a key stays pressed: {out:?}");
+        let downs = out
+            .iter()
+            .filter(|(_, c, v)| *c == KeyCode::KEY_A.0 && *v == 1)
+            .count();
+        assert_eq!(downs, 2, "both presses went out: {out:?}");
     }
 
     #[test]
