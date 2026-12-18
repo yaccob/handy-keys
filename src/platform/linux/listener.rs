@@ -152,6 +152,9 @@ struct LinuxState {
     /// went out through it: what the desktop sees, for the held keys that
     /// go out later with the modifiers of their press.
     forwarded: HashMap<PathBuf, Modifiers>,
+    /// Each keyboard's number for the sluice's key ids.
+    #[allow(dead_code)]
+    device_ids: HashMap<PathBuf, u32>,
 }
 
 /// The listener's part of tap-through hotkeys. A held-back event is kept as
@@ -315,6 +318,7 @@ pub(crate) fn spawn(
         reported: ReportedDown::default(),
         sluice,
         forwarded: HashMap::new(),
+        device_ids: HashMap::new(),
     };
     // Adopt modifiers physically held right now (e.g. the listener was
     // started from a hotkey press) so they ride along on the next event.
@@ -1530,6 +1534,7 @@ mod tests {
             reported: ReportedDown::default(),
             sluice: None,
             forwarded: HashMap::new(),
+            device_ids: HashMap::new(),
         };
         (state, rx, blocking)
     }
@@ -1661,6 +1666,11 @@ mod tests {
             ..SluiceConfig::default()
         });
         control.set_switch_keys(&["Alt+Tab".parse().unwrap(), "Super".parse().unwrap()]);
+        // The caller looked: no password field has the focus.
+        control.gate().allow_until(
+            crate::sluice::LINUX_WINDOW,
+            Instant::now() + Duration::from_secs(600),
+        );
         control.close();
         (state, sluice, control)
     }
@@ -1882,10 +1892,15 @@ mod tests {
             out,
             vec![
                 on(1, KeyCode::KEY_LEFTALT, 1),
-                // Typed without Alt: Alt up for the moment.
+                // Typed without Alt: Alt up for the moment, with the mask
+                // key beside it each way, so no Alt is ever tapped alone.
+                on(1, KeyCode::KEY_UNKNOWN, 1),
+                on(1, KeyCode::KEY_UNKNOWN, 0),
                 on(1, KeyCode::KEY_LEFTALT, 0),
                 on(1, KeyCode::KEY_A, 1),
                 on(1, KeyCode::KEY_LEFTALT, 1),
+                on(1, KeyCode::KEY_UNKNOWN, 1),
+                on(1, KeyCode::KEY_UNKNOWN, 0),
                 on(1, KeyCode::KEY_A, 0),
                 on(1, KeyCode::KEY_TAB, 1),
                 on(1, KeyCode::KEY_TAB, 0),
@@ -2375,5 +2390,255 @@ mod tests {
         assert!(truncated.len() <= 5);
         // Round-trips as valid UTF-8 (would panic on a mid-code-point cut).
         assert_eq!(truncated, "éé");
+    }
+
+    // --- Nothing stays down, nothing waits that must act at once ---
+
+    /// What a clone holds down at the end, as the kernel keeps it: a
+    /// key-down sets the key, a key-up clears it (one for a key not down is
+    /// dropped), a repeat changes nothing.
+    fn still_down(out: &Out) -> Vec<(PathBuf, u16)> {
+        let mut down: Vec<(PathBuf, u16)> = Vec::new();
+        for (p, code, value) in out {
+            let k = (p.clone(), *code);
+            match value {
+                1 => {
+                    if !down.contains(&k) {
+                        down.push(k)
+                    }
+                }
+                0 => down.retain(|d| d != &k),
+                _ => {}
+            }
+        }
+        down
+    }
+
+    #[test]
+    fn two_keyboards_typing_the_same_key_leave_nothing_pressed() {
+        let (mut state, sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        let kb = "AT Translated Set 2 keyboard";
+        type_on(&mut state, &mut out, 1, kb, KeyCode::KEY_A, KEY_PRESSED);
+        type_on(
+            &mut state,
+            &mut out,
+            2,
+            "USB keyboard",
+            KeyCode::KEY_A,
+            KEY_PRESSED,
+        );
+        type_on(&mut state, &mut out, 1, kb, KeyCode::KEY_A, KEY_RELEASED);
+        type_on(
+            &mut state,
+            &mut out,
+            2,
+            "USB keyboard",
+            KeyCode::KEY_A,
+            KEY_RELEASED,
+        );
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(still_down(&out), vec![], "a key stays pressed: {out:?}");
+    }
+
+    #[test]
+    fn a_held_key_whose_keyboard_went_away_leaves_nothing_pressed() {
+        let (mut state, sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        // Pressed on keyboard 1, which goes away before its key-up.
+        type_key(&mut state, &mut out, KeyCode::KEY_A, KEY_PRESSED);
+        control.open(Release::Replay);
+        let due = sluice_due(&sluice, Instant::now());
+        for (p, e) in held_frames(due, &state.forwarded, &[kb(2)]) {
+            out.push((p, e.code(), e.value()));
+        }
+        assert_eq!(still_down(&out), vec![], "a key stays pressed: {out:?}");
+    }
+
+    #[test]
+    fn a_key_up_in_a_resync_leaves_nothing_pressed() {
+        let (mut state, sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        type_key(&mut state, &mut out, KeyCode::KEY_A, KEY_PRESSED);
+        // SYN_DROPPED: the key-up comes during the resync.
+        let path = kb(1);
+        let judged = judge(
+            &mut state,
+            Source {
+                path: &path,
+                name: "AT Translated Set 2 keyboard",
+                grabbed: true,
+            },
+            KeyCode::KEY_A,
+            KEY_RELEASED,
+            Duration::ZERO,
+            true,
+        );
+        if judged.passes {
+            out.push((path.clone(), KeyCode::KEY_A.0, KEY_RELEASED));
+        }
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(still_down(&out), vec![], "a key stays pressed: {out:?}");
+    }
+
+    #[test]
+    fn super_l_acts_at_once_while_keys_are_held() {
+        // DanyWhere's configuration: commands Hold, "Super" a switch.
+        let (mut state, _sluice, _control) = sluiced(&[]);
+        let mut out = Vec::new();
+        type_key(&mut state, &mut out, KeyCode::KEY_LEFTMETA, KEY_PRESSED);
+        type_key(&mut state, &mut out, KeyCode::KEY_L, KEY_PRESSED);
+        assert!(
+            out.contains(&on(1, KeyCode::KEY_L, 1)),
+            "Super+L waits for the dictation's end: {out:?}"
+        );
+    }
+
+    /// Whether the desktop sees a modifier pressed and released with no
+    /// other key between (an Alt tap focuses the menu bar in Firefox and
+    /// KDE's applications, a Super tap opens GNOME's overview).
+    fn modifier_tapped_alone(out: &Out) -> bool {
+        let mods = [
+            KeyCode::KEY_LEFTALT.0,
+            KeyCode::KEY_RIGHTALT.0,
+            KeyCode::KEY_LEFTMETA.0,
+            KeyCode::KEY_RIGHTMETA.0,
+        ];
+        let mut armed: Vec<u16> = Vec::new();
+        for (_, code, value) in out {
+            if mods.contains(code) {
+                match value {
+                    1 => armed.push(*code),
+                    0 if armed.contains(code) => return true,
+                    _ => {}
+                }
+            } else if *value == 1 {
+                armed.clear();
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn alt_tab_with_keys_held_taps_no_alt_alone() {
+        let (mut state, _sluice, _control) = sluiced(&[]);
+        let mut out = Vec::new();
+        tap(&mut state, &mut out, KeyCode::KEY_A);
+        type_key(&mut state, &mut out, KeyCode::KEY_LEFTALT, KEY_PRESSED);
+        type_key(&mut state, &mut out, KeyCode::KEY_TAB, KEY_PRESSED);
+        assert!(!modifier_tapped_alone(&out), "Alt tapped alone: {out:?}");
+    }
+
+    #[test]
+    fn every_key_with_super_acts_at_once_and_lets_out_what_is_held_first() {
+        for key in [
+            KeyCode::KEY_TAB,
+            KeyCode::KEY_1,
+            KeyCode::KEY_LEFT,
+            KeyCode::KEY_D,
+        ] {
+            let (mut state, _sluice, control) = sluiced(&[]);
+            let mut out = Vec::new();
+            tap(&mut state, &mut out, KeyCode::KEY_A);
+            type_key(&mut state, &mut out, KeyCode::KEY_LEFTSHIFT, KEY_PRESSED);
+            type_key(&mut state, &mut out, KeyCode::KEY_LEFTMETA, KEY_PRESSED);
+            type_key(&mut state, &mut out, key, KEY_PRESSED);
+            type_key(&mut state, &mut out, key, KEY_RELEASED);
+            let a = out.iter().position(|e| *e == on(1, KeyCode::KEY_A, 1));
+            let k = out.iter().position(|e| *e == on(1, key, 1));
+            assert!(a.is_some() && k.is_some() && a < k, "{key:?}: {out:?}");
+            assert!(out.contains(&on(1, key, 0)), "{key:?}: {out:?}");
+            assert_eq!(control.state(), SluiceState::Closed { held: 0 });
+        }
+    }
+
+    #[test]
+    fn a_shut_gate_holds_no_fresh_press_but_keeps_what_it_holds_in_pairs() {
+        let (mut state, sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        type_key(&mut state, &mut out, KeyCode::KEY_A, KEY_PRESSED);
+        // The focus went to a password field: the caller shut the gate.
+        control.gate().shut();
+        tap(&mut state, &mut out, KeyCode::KEY_B);
+        type_key(&mut state, &mut out, KeyCode::KEY_A, KEY_RELEASED);
+        assert_eq!(
+            out,
+            vec![on(1, KeyCode::KEY_B, 1), on(1, KeyCode::KEY_B, 0)],
+            "only the fresh press went on"
+        );
+        // A gate that ran out is shut too.
+        control
+            .gate()
+            .allow_until(crate::sluice::LINUX_WINDOW, Instant::now());
+        tap(&mut state, &mut out, KeyCode::KEY_C);
+        assert_eq!(control.state(), SluiceState::Closed { held: 2 });
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(
+            out[4..],
+            [on(1, KeyCode::KEY_A, 1), on(1, KeyCode::KEY_A, 0)]
+        );
+        assert_eq!(still_down(&out), vec![]);
+    }
+
+    #[test]
+    fn keys_typed_in_a_resync_follow_what_was_held_before() {
+        let (mut state, sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        tap(&mut state, &mut out, KeyCode::KEY_A);
+        let path = kb(1);
+        let source = Source {
+            path: &path,
+            name: "AT Translated Set 2 keyboard",
+            grabbed: true,
+        };
+        let judged = judge(
+            &mut state,
+            source,
+            KeyCode::KEY_B,
+            KEY_PRESSED,
+            Duration::ZERO,
+            true,
+        );
+        for (p, e) in held_frames(judged.release, &state.forwarded, &[kb(1)]) {
+            out.push((p, e.code(), e.value()));
+        }
+        assert!(judged.passes);
+        out.push(on(1, KeyCode::KEY_B, 1));
+        assert_eq!(
+            out,
+            vec![
+                on(1, KeyCode::KEY_A, 1),
+                on(1, KeyCode::KEY_A, 0),
+                on(1, KeyCode::KEY_B, 1)
+            ]
+        );
+        assert_eq!(control.state(), SluiceState::Closed { held: 0 });
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(out.len(), 3);
+    }
+
+    #[test]
+    fn a_panic_under_the_sluices_lock_loses_nothing_it_held() {
+        let (mut state, sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        tap(&mut state, &mut out, KeyCode::KEY_A);
+        let poisoner = Arc::clone(&sluice);
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.shared.state.lock().unwrap();
+            panic!("poison the sluice's lock");
+        })
+        .join();
+        assert!(sluice.shared.state.is_poisoned());
+        assert_eq!(control.state(), SluiceState::Closed { held: 2 });
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(
+            out,
+            vec![on(1, KeyCode::KEY_A, 1), on(1, KeyCode::KEY_A, 0)]
+        );
     }
 }

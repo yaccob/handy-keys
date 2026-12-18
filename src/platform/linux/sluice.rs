@@ -181,6 +181,11 @@ pub(crate) fn kind_of(sluice: &LinuxSluice, modifiers: Modifiers, key: Option<Ke
 }
 
 /// The manager's handle on the sluice.
+/// The mask key: a key without a meaning, for a modifier lifted or pressed
+/// again around a key that goes out without it.
+#[allow(dead_code)]
+pub(crate) const MASK_KEY: u16 = KeyCode::KEY_UNKNOWN.0;
+
 pub(crate) struct LinuxSluiceControl(pub Arc<LinuxSluice>);
 
 impl SluiceControl for LinuxSluiceControl {
@@ -604,5 +609,73 @@ mod tests {
         let out = s.take_outbox();
         assert_eq!(out.len(), 1);
         assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) }, 0);
+    }
+
+    const LALT: u16 = KeyCode::KEY_LEFTALT.0;
+    const LMETA: u16 = KeyCode::KEY_LEFTMETA.0;
+
+    #[test]
+    fn alt_and_super_lifted_for_a_key_are_never_seen_alone() {
+        for (bit, code) in [(Modifiers::OPT_LEFT, LALT), (Modifiers::CMD_LEFT, LMETA)] {
+            let forwarded = HashMap::from([(kb(1), bit)]);
+            let frames = held_frames(
+                vec![Replay::Down(held(1, A, Modifiers::empty()))],
+                &forwarded,
+                &[kb(1)],
+            );
+            assert_eq!(
+                seen(&frames),
+                vec![
+                    (kb(1), MASK_KEY, 1),
+                    (kb(1), MASK_KEY, 0),
+                    (kb(1), code, 0),
+                    (kb(1), A, 1),
+                    (kb(1), code, 1),
+                    (kb(1), MASK_KEY, 1),
+                    (kb(1), MASK_KEY, 0),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_press_whose_keyboard_went_away_goes_out_whole_on_another() {
+        let frames = held_frames(
+            vec![
+                Replay::Down(held(1, A, Modifiers::empty())),
+                Replay::RepeatAsPress(held(1, A, Modifiers::empty())),
+            ],
+            &HashMap::new(),
+            &[kb(2)],
+        );
+        assert_eq!(
+            seen(&frames),
+            vec![(kb(2), A, 1), (kb(2), A, 0), (kb(2), A, 1), (kb(2), A, 0)]
+        );
+    }
+
+    #[test]
+    fn with_super_a_switch_every_key_with_super_is_one() {
+        let s = sluice();
+        let control = LinuxSluiceControl(Arc::clone(&s));
+        assert_eq!(
+            kind_of(&s, Modifiers::CMD_LEFT, Some(Key::L)),
+            KeyKind::Command,
+            "not while Super isn't a switch"
+        );
+        control.set_switch_keys(&["Super".parse().unwrap()]);
+        for modifiers in [
+            Modifiers::CMD_LEFT,
+            Modifiers::CMD_RIGHT | Modifiers::SHIFT_LEFT,
+            Modifiers::CMD_LEFT | Modifiers::CTRL_LEFT,
+        ] {
+            for key in [Key::L, Key::Num1, Key::Tab, Key::LeftArrow, Key::Escape] {
+                assert_eq!(kind_of(&s, modifiers, Some(key)), KeyKind::Switch);
+            }
+        }
+        assert_eq!(
+            kind_of(&s, Modifiers::CTRL_LEFT, Some(Key::L)),
+            KeyKind::Command
+        );
     }
 }
