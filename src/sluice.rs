@@ -268,6 +268,13 @@ pub(crate) enum KeyKind {
     /// keys go out first, to the window they were typed in, then it acts;
     /// the sluice stays closed for the window it switches to.
     Switch,
+    /// A key the system acts on itself and that must reach it as typed
+    /// (Windows: Win and every key while it is down, Win+L above all,
+    /// which locks only as the person typed it): the held keys go out
+    /// first, then it passes untouched; never held, not even while a
+    /// replay is on its way.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    Shell,
 }
 
 /// How the sluice behaves.
@@ -505,7 +512,14 @@ impl<E> Sluice<E> {
         self.held_presses.contains(&key_id)
     }
 
-    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    /// Everything held, to go out now ahead of an event at hand, whatever
+    /// the policies say; the sluice stays as it is.
+    pub(crate) fn take_ahead(&mut self) -> Vec<Replay<E>> {
+        self.take_all()
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     /// Whether the sluice holds fresh presses now (closed, or draining).
     pub(crate) fn is_holding(&self) -> bool {
         !matches!(self.gate, Gate::Open)
@@ -726,6 +740,12 @@ impl<E> Sluice<E> {
         if kind == KeyKind::Switch && !draining {
             return self.release_ahead();
         }
+        if kind == KeyKind::Shell {
+            if draining {
+                return SluiceOutcome::untouched();
+            }
+            return self.release_ahead();
+        }
         if !draining && self.queue.len() >= self.config.max_events {
             self.gate = Gate::Open;
             let mut out = self.release_ahead();
@@ -858,46 +878,93 @@ impl<E> Sluice<E> {
 /// What a backend lets out of the sluice, in order, kept while nothing
 /// it can reach is in front (Windows: a window of higher rights, another
 /// desktop), so nothing is sent where it would be lost.
+///
+/// Events are put in under a short lock ([`Outbox::push`]) and sent by
+/// [`Outbox::flush`] with no lock of the sluice's or the outbox's held:
+/// Windows' `SendInput` waits for the low-level hook to judge each event,
+/// and the hook takes those locks, so a send under them would keep the hook
+/// waiting until Windows removes it. One sender at a time keeps the order;
+/// a flush that finds another sender at work leaves its events to it.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) struct Outbox<T> {
     waiting: Mutex<Vec<T>>,
+    sending: Mutex<()>,
 }
 
 impl<T> Default for Outbox<T> {
     fn default() -> Self {
         Self {
             waiting: Mutex::new(Vec::new()),
+            sending: Mutex::new(()),
         }
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 impl<T> Outbox<T> {
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    /// Puts `events` behind what waits and, where `reaches` says a replay
-    /// reaches the window in front now, hands everything to `send`, under
-    /// the lock, so two senders never interleave.
+    fn queue(&self) -> std::sync::MutexGuard<'_, Vec<T>> {
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Puts `events` behind what waits; sends nothing.
+    pub(crate) fn push(&self, events: impl IntoIterator<Item = T>) {
+        self.queue().extend(events);
+    }
+
+    /// Sends what waits, in order, where `reaches` says a replay reaches
+    /// the window in front now; `send` is called with no lock held. Returns
+    /// at once where another thread sends: that one sends these too.
+    pub(crate) fn flush(&self, mut reaches: impl FnMut() -> bool, mut send: impl FnMut(Vec<T>)) {
+        loop {
+            let Ok(sending) = self.sending.try_lock() else {
+                return;
+            };
+            if self.queue().is_empty() || !reaches() {
+                return;
+            }
+            let batch = std::mem::take(&mut *self.queue());
+            send(batch);
+            drop(sending);
+            // What came in while this sender held the turn and found it
+            // taken is this sender's to send.
+            if self.queue().is_empty() {
+                return;
+            }
+        }
+    }
+
+    /// Puts `events` behind what waits and flushes ([`Outbox::flush`]).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn send(
         &self,
         events: Vec<T>,
-        reaches: impl FnOnce() -> bool,
-        send: impl FnOnce(Vec<T>),
+        reaches: impl FnMut() -> bool,
+        send: impl FnMut(Vec<T>),
     ) {
-        let mut waiting = self
-            .waiting
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        waiting.extend(events);
-        if waiting.is_empty() || !reaches() {
-            return;
-        }
-        send(std::mem::take(&mut *waiting));
+        self.push(events);
+        self.flush(reaches, send);
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     /// How many events wait.
     pub(crate) fn waiting(&self) -> usize {
-        self.waiting.lock().map_or(0, |w| w.len())
+        self.queue().len()
+    }
+
+    /// Whether the last event waiting that `is_of` names is one that
+    /// `is_down` calls a press: its release must follow it in here.
+    pub(crate) fn holds_press(
+        &self,
+        is_of: impl Fn(&T) -> bool,
+        is_down: impl Fn(&T) -> bool,
+    ) -> bool {
+        self.queue()
+            .iter()
+            .rev()
+            .find(|e| is_of(e))
+            .is_some_and(is_down)
     }
 }
 

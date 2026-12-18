@@ -113,6 +113,8 @@ fn rig(blocking: &[&str]) -> WinSluiceArc {
         down_mods: HashSet::new(),
         sluice_out: Vec::new(),
         reach_seen: None,
+        win_copied: false,
+        lock_screen: false,
     };
     HOOK_CONTEXT.with(|cell| *cell.borrow_mut() = Some(ctx));
     sluice
@@ -297,11 +299,14 @@ fn where_a_replay_cant_reach_nothing_is_held_and_nothing_is_sent() {
 fn injected_events_pass_a_closed_sluice() {
     let sluice = rig(&[]);
     close(&sluice);
-    // DanyWhere's own paste, Ctrl+V.
-    assert!(!event(VK_CTRL_L, 0, true, LLKHF_INJECTED.0, 0));
-    assert!(!event(0x56, 0, true, LLKHF_INJECTED.0, 0));
-    assert!(!event(0x56, 0, false, LLKHF_INJECTED.0, 0));
-    assert!(!event(VK_CTRL_L, 0, false, LLKHF_INJECTED.0, 0));
+    // DanyWhere's own paste, Ctrl+V, with Enigo's mark; its own keys with
+    // the tap-through replay's.
+    for extra in [win_sluice::ENIGO_MARK, REPLAY_EXTRA_INFO] {
+        assert!(!event(VK_CTRL_L, 0, true, LLKHF_INJECTED.0, extra));
+        assert!(!event(0x56, 0, true, LLKHF_INJECTED.0, extra));
+        assert!(!event(0x56, 0, false, LLKHF_INJECTED.0, extra));
+        assert!(!event(VK_CTRL_L, 0, false, LLKHF_INJECTED.0, extra));
+    }
     assert_eq!(state(&sluice), SluiceState::Closed { held: 0 });
 }
 
@@ -336,15 +341,21 @@ fn win_and_a_number_switch_and_win_tab_too() {
     WinSluiceControl(Arc::clone(&sluice))
         .set_switch_keys(&["Super+Tab".parse().unwrap(), "Super+1".parse().unwrap()]);
     close(&sluice);
-    assert!(down(VK_WIN_L));
-    assert!(down(VK_1));
-    assert_eq!(sent(), vec![(VK_WIN_L, true), (VK_1, true)]);
+    // Nothing held: Win and its keys reach the shell as typed.
+    assert!(!down(VK_WIN_L));
+    assert!(!down(VK_1));
     assert!(!up(VK_1));
     assert!(!up(VK_WIN_L));
-    take_sent();
+    assert!(sent().is_empty());
+    // Something held: it goes out first, Win follows it as a copy, and its
+    // keys pass as typed.
+    assert!(tap(VK_A));
     assert!(down(VK_WIN_L));
-    assert!(down(VK_TAB));
-    assert_eq!(sent(), vec![(VK_WIN_L, true), (VK_TAB, true)]);
+    assert!(!down(VK_TAB));
+    assert_eq!(sent(), vec![(VK_A, true), (VK_A, false), (VK_WIN_L, true)]);
+    assert!(!up(VK_TAB));
+    assert!(!up(VK_WIN_L));
+    assert_eq!(state(&sluice), SluiceState::Closed { held: 0 });
 }
 
 #[test]
@@ -571,6 +582,7 @@ fn review_the_hook_never_waits_for_a_lock_the_sluice_holds_while_it_sends() {
         scan: 0,
         extended: false,
         is_key_down: true,
+        mods: None,
     };
     {
         let mut s = sluice.lock().unwrap();
@@ -629,6 +641,11 @@ fn review_win_l_with_keys_held_sends_them_first_and_types_no_l() {
         l_blocked || out.contains(&(VK_WIN_L, true)),
         "L reaches the system without Win: {out:?}"
     );
+    assert_eq!(
+        win_sluice::SCREEN_LOCKS.with(Cell::get),
+        1,
+        "the screen is locked as Win+L would have"
+    );
 }
 
 #[test]
@@ -668,7 +685,10 @@ fn review_a_key_the_gate_wont_hold_never_overtakes_what_is_held() {
     let sluice = rig(&[]);
     close(&sluice);
     assert!(tap(VK_A));
-    sluice.shared.gate.shut();
+    // The gate flickers: its time ran out for this window before the next
+    // look's answer (a shut gate is a known password field, where a key
+    // passes at once and what is held waits for the text).
+    sluice.shared.gate.allow_until(FRONT, Instant::now());
     let e_blocked = down(VK_E);
     let out = sent();
     assert!(
@@ -749,7 +769,10 @@ fn review_another_programs_injected_key_is_held_in_order() {
     close(&sluice);
     assert!(tap(VK_A));
     let e_blocked = event(VK_E, 0, true, LLKHF_INJECTED.0, 0);
-    assert!(e_blocked, "another program's E overtakes the A typed earlier");
+    assert!(
+        e_blocked,
+        "another program's E overtakes the A typed earlier"
+    );
     event(VK_E, 0, false, LLKHF_INJECTED.0, 0);
     let out = keys(&open_all(&sluice));
     assert_eq!(
@@ -780,6 +803,7 @@ fn review_a_unicode_packet_goes_out_as_its_character() {
         scan: 0x00E9,
         extended: false,
         is_key_down: true,
+        mods: None,
     };
     let inputs = win_sluice::key_inputs(&[(packet, REPLAY_EXTRA_INFO)]);
     // SAFETY: a keyboard input.
@@ -840,4 +864,111 @@ fn review_a_poisoned_sluice_still_lets_out_what_it_held() {
     .join();
     let out = keys(&open_all(&sluice));
     assert_eq!(out, vec![(VK_A, true), (VK_A, false)]);
+}
+
+// --- Each key with the modifiers it was typed with ---
+
+fn typed(vk: u16, down: bool, mods: Option<u8>) -> (HeldKey, usize) {
+    (
+        HeldKey {
+            vk,
+            scan: 0,
+            extended: false,
+            is_key_down: down,
+            mods,
+        },
+        0,
+    )
+}
+
+fn bit(vk: u16) -> u8 {
+    win_sluice::modifier_bit(vk).unwrap()
+}
+
+#[test]
+fn a_key_typed_with_the_modifiers_down_now_goes_out_as_it_is() {
+    let batch = vec![
+        typed(VK_A, true, Some(bit(VK_SHIFT_L))),
+        typed(VK_A, false, Some(bit(VK_SHIFT_L))),
+    ];
+    let out = win_sluice::with_modifiers(batch, bit(VK_SHIFT_L));
+    assert_eq!(keys(&out), vec![(VK_A, true), (VK_A, false)]);
+}
+
+#[test]
+fn a_ctrl_down_now_but_not_when_typed_is_lifted_around_the_key() {
+    let out = win_sluice::with_modifiers(vec![typed(VK_A, true, Some(0))], bit(VK_CTRL_L));
+    assert_eq!(
+        keys(&out),
+        vec![(VK_CTRL_L, false), (VK_A, true), (VK_CTRL_L, true)],
+        "no Ctrl+A where an 'a' was typed"
+    );
+}
+
+#[test]
+fn a_lifted_alt_gets_a_mask_first_so_no_menu_opens() {
+    let out = win_sluice::with_modifiers(vec![typed(VK_A, true, Some(0))], bit(VK_ALT_L));
+    assert_eq!(
+        keys(&out),
+        vec![
+            (MENU_MASK_VK, true),
+            (MENU_MASK_VK, false),
+            (VK_ALT_L, false),
+            (VK_A, true),
+            (VK_ALT_L, true)
+        ]
+    );
+}
+
+#[test]
+fn a_held_shift_going_out_ahead_counts_for_the_keys_behind_it() {
+    let batch = vec![
+        typed(VK_SHIFT_L, true, Some(0)),
+        typed(VK_A, true, Some(bit(VK_SHIFT_L))),
+        typed(VK_A, false, Some(bit(VK_SHIFT_L))),
+        typed(VK_SHIFT_L, false, Some(bit(VK_SHIFT_L))),
+        typed(VK_E, true, Some(0)),
+    ];
+    let out = win_sluice::with_modifiers(batch, 0);
+    assert_eq!(
+        keys(&out),
+        vec![
+            (VK_SHIFT_L, true),
+            (VK_A, true),
+            (VK_A, false),
+            (VK_SHIFT_L, false),
+            (VK_E, true)
+        ],
+        "nothing added where the replay itself carries the modifiers"
+    );
+}
+
+#[test]
+fn altgrs_phantom_ctrl_is_no_modifier_of_its_own() {
+    let phantom = HeldKey {
+        vk: VK_CTRL_L,
+        scan: 0x21D,
+        extended: false,
+        is_key_down: true,
+        mods: None,
+    };
+    let batch = vec![
+        (phantom, 0),
+        typed(VK_ALT_R, true, Some(0)),
+        typed(VK_Q, true, Some(bit(VK_ALT_R))),
+    ];
+    let out = win_sluice::with_modifiers(batch, 0);
+    assert_eq!(
+        keys(&out),
+        vec![(VK_CTRL_L, true), (VK_ALT_R, true), (VK_Q, true)]
+    );
+}
+
+#[test]
+fn modifiers_the_sluice_sends_itself_never_carry_a_mark_that_holds_them() {
+    let out = win_sluice::with_modifiers(vec![typed(VK_A, true, Some(bit(VK_SHIFT_L)))], 0);
+    assert!(out
+        .iter()
+        .filter(|(k, _)| k.vk == VK_SHIFT_L)
+        .all(|(_, extra)| *extra == REPLAY_EXTRA_INFO));
 }

@@ -20,26 +20,42 @@
 //!   so [`SluiceControl::mark`] does nothing here and nothing goes out
 //!   before the caller's end ([`SluiceControl::open_to_mark`] finds no
 //!   mark).
-//! - **Never under the hook's feet:** nothing here waits for anything but
-//!   the sluice's short locks, so the hook returns at once.
+//! - **Never under the hook's feet:** `SendInput` waits for the hook to
+//!   judge each event it sends, and the hook takes the sluice's and the
+//!   outbox's locks; so nothing is sent while either is held
+//!   ([`Outbox::flush`]), and the hook itself only ever waits for those
+//!   short locks.
+//! - **Each key with its modifiers:** a held key carries the modifiers the
+//!   system had down when it was typed ([`HeldKey::mods`]); where they
+//!   differ when it goes out (a Shift pressed before the sluice closed and
+//!   let go of since), the missing ones are pressed around it and the extra
+//!   ones lifted ([`with_modifiers`]).
+//! - **Win and the shell:** Win and every key typed with it are the
+//!   shell's: what is held goes out first, and they pass as typed, since an
+//!   injected Win+L doesn't lock the screen ([`KeyKind::Shell`]).
+//! - **Other programs' keys:** a key another program injected (a remapping
+//!   tool, an on-screen keyboard) is typed like any other; only the
+//!   caller's own events pass ([`is_own_injection`]).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_XDOWN, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_XDOWN, MOUSEINPUT,
+    MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
 
+use super::keycode::is_altgr_phantom_ctrl;
 use super::listener::{
     front_rights, front_window, on_input_desktop, refuses_our_messages, HeldKey, REPLAY_EXTRA_INFO,
 };
 use crate::platform::state::replay_reaches;
 use crate::sluice::{
-    KeyKind, Numbered, Outbox, Release, Replay, Sluice, SluiceConfig, SluiceControl, SluiceGate,
-    SluiceShared, SluiceState,
+    GateVerdict, KeyKind, Numbered, Outbox, Release, Replay, Sluice, SluiceConfig, SluiceControl,
+    SluiceGate, SluiceShared, SluiceState,
 };
 use crate::tap_through::PressPart;
 use crate::types::{Hotkey, Key, Modifiers};
@@ -64,6 +80,59 @@ pub(super) const REACH_FRESH: Duration = Duration::from_millis(250);
 /// How often the watcher tries again to let out what waits for a window a
 /// replay reaches.
 const OUTBOX_AGAIN: Duration = Duration::from_millis(100);
+
+/// The `dwExtraInfo` Enigo marks its events with by default
+/// (`enigo::EVENT_MARKER`): the caller's own paste, which passes a closed
+/// sluice ([`crate::SluiceConfig::hold_own_events`]).
+pub(super) const ENIGO_MARK: usize = 100;
+
+/// Whether an injected event is the caller's own (its paste, its keys):
+/// those pass a closed sluice; any other program's are typed keys.
+pub(super) fn is_own_injection(extra: usize) -> bool {
+    extra == ENIGO_MARK || extra == REPLAY_EXTRA_INFO
+}
+
+/// The virtual key Windows' "packet" carries a Unicode character in.
+const VK_PACKET: u16 = 0xE7;
+
+/// The virtual key of a menu mask the sluice sends itself (the hook's own
+/// mask key; it maps to nothing).
+const MASK_VK: u16 = 0xE8;
+
+/// The modifier keys a held key carries the state of ([`HeldKey::mods`]),
+/// one bit each, in this order.
+const MODIFIER_VKS: [u16; 8] = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C];
+
+/// The bit of a modifier key among [`MODIFIER_VKS`].
+pub(crate) fn modifier_bit(vk: u16) -> Option<u8> {
+    MODIFIER_VKS.iter().position(|m| *m == vk).map(|i| 1u8 << i)
+}
+
+/// Whether a modifier's key is an extended one (the right Ctrl and Alt,
+/// both Win keys).
+fn modifier_extended(vk: u16) -> bool {
+    matches!(vk, 0xA3 | 0xA5 | 0x5B | 0x5C)
+}
+
+/// What the screen lock does; a test counts instead of locking.
+#[cfg(not(test))]
+pub(crate) fn lock_screen() {
+    use windows::Win32::System::Shutdown::LockWorkStation;
+    // SAFETY: no arguments; it fails where locking is switched off.
+    if unsafe { LockWorkStation() }.is_err() {
+        eprintln!("handy-keys: the screen couldn't be locked");
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SCREEN_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn lock_screen() {
+    SCREEN_LOCKS.with(|l| l.set(l.get() + 1));
+}
 
 /// `dwExtraInfo` of an event let out with number `seq`; a number of 0
 /// (an event whose return ends nothing) goes as a tap-through replay.
@@ -93,6 +162,26 @@ pub(crate) struct WinSluice {
     pub outbox: Outbox<(HeldKey, usize)>,
     /// How to look at the window in front; the system's, or a test's.
     pub looks: Looks,
+    /// The modifier keys the system has down now, as the hook saw them pass
+    /// ([`modifier_bit`]): what a held key's [`HeldKey::mods`] is compared
+    /// with when it goes out.
+    pub sys_mods: AtomicU8,
+}
+
+/// Whether the hook may hold a fresh press for the window in front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MayHold {
+    Yes,
+    /// The caller's gate lets it pass ([`GateVerdict::Pass`]: a password
+    /// field, another window): it goes to the application at once with
+    /// the modifiers it was typed with; what is held keeps waiting.
+    Pass,
+    /// The gate ran out for this window ([`GateVerdict::LetOutFirst`]):
+    /// what is held goes first, then the press.
+    LetOutFirst,
+    /// A replay can't reach the window in front: the press goes there as
+    /// typed; what is held waits for a window it reaches.
+    Unreachable,
 }
 
 /// How the sluice looks at the window in front.
@@ -119,32 +208,68 @@ impl WinSluice {
             shared: SluiceShared::new(),
             outbox: Outbox::default(),
             looks,
+            sys_mods: AtomicU8::new(0),
         })
     }
 
+    /// The sluice's state; a panic under its lock loses nothing held.
     pub(crate) fn lock(&self) -> Option<MutexGuard<'_, Sluice<HeldKey>>> {
-        self.shared.state.lock().ok()
+        Some(
+            self.shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     /// Lets `events` out behind what waits, into the window in front where
-    /// a replay reaches it, else keeps them waiting.
+    /// a replay reaches it, else keeps them waiting. Never with the
+    /// sluice's lock held ([`Outbox::flush`]).
     pub(crate) fn let_out(&self, events: Vec<(HeldKey, usize)>) {
-        let looks = self.looks;
-        self.outbox.send(
-            events,
-            || (looks.reaches)((looks.front)()),
-            |all| (looks.send)(&all),
+        self.outbox.push(events);
+        self.flush();
+    }
+
+    /// Lets out what the sluice handed out, each with its number. Never
+    /// with the sluice's lock held.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn let_out_numbered(&self, events: Vec<Numbered<HeldKey>>) {
+        self.push_numbered(events);
+        self.flush();
+    }
+
+    /// Puts what the sluice handed out behind what waits, in the order
+    /// handed out: called under the sluice's lock, sends nothing.
+    pub(crate) fn push_numbered(&self, events: Vec<Numbered<HeldKey>>) {
+        self.outbox.push(
+            events
+                .into_iter()
+                .map(|n| (key_of(n.replay), extra_of(n.seq))),
         );
     }
 
-    /// Lets out what the sluice handed out, each with its number.
-    pub(crate) fn let_out_numbered(&self, events: Vec<Numbered<HeldKey>>) {
-        self.let_out(
-            events
-                .into_iter()
-                .map(|n| (key_of(n.replay), extra_of(n.seq)))
-                .collect(),
+    /// Sends what waits where a replay reaches the window in front, each
+    /// key with the modifiers it was typed with ([`with_modifiers`]).
+    pub(crate) fn flush(&self) {
+        let looks = self.looks;
+        self.outbox.flush(
+            || (looks.reaches)((looks.front)()),
+            |batch| {
+                let now_down = self.sys_mods.load(Ordering::SeqCst);
+                (looks.send)(&with_modifiers(batch, now_down));
+            },
         );
+    }
+
+    /// The hook saw a modifier event reach the system.
+    pub(crate) fn note_modifier(&self, vk: u16, down: bool) {
+        if let Some(bit) = modifier_bit(vk) {
+            if down {
+                self.sys_mods.fetch_or(bit, Ordering::SeqCst);
+            } else {
+                self.sys_mods.fetch_and(!bit, Ordering::SeqCst);
+            }
+        }
     }
 
     /// What the hook decides for a key event no hotkey claimed: whether a
@@ -154,18 +279,23 @@ impl WinSluice {
         &self,
         reach_seen: &mut Option<(Option<isize>, Instant, bool)>,
         now: Instant,
-    ) -> bool {
+    ) -> MayHold {
         let front = (self.looks.front)();
-        if !self.shared.gate.allows(front, now) {
-            return false;
-        }
-        match *reach_seen {
+        let reaches = match *reach_seen {
             Some((seen, at, reaches)) if seen == front && now < at + REACH_FRESH => reaches,
             _ => {
                 let reaches = (self.looks.reaches)(front);
                 *reach_seen = Some((front, now, reaches));
                 reaches
             }
+        };
+        if !reaches {
+            return MayHold::Unreachable;
+        }
+        match self.shared.gate.verdict(front, now) {
+            GateVerdict::Hold => MayHold::Yes,
+            GateVerdict::Pass => MayHold::Pass,
+            GateVerdict::LetOutFirst => MayHold::LetOutFirst,
         }
     }
 }
@@ -180,6 +310,9 @@ pub(crate) fn kind_of(
 ) -> KeyKind {
     if key == Some(Key::Escape) {
         KeyKind::Release
+    } else if part == PressPart::Down && modifiers.intersects(Modifiers::CMD) {
+        // Win itself and every key typed with it: the shell's.
+        KeyKind::Shell
     } else if part == PressPart::Down && shared.is_switch(modifiers, key) {
         KeyKind::Switch
     } else if modifiers.intersects(Modifiers::CMD | Modifiers::CTRL) {
@@ -224,6 +357,7 @@ pub(crate) fn hold_menu_mask(sluice: &mut Sluice<HeldKey>, mask_vk: u16) {
         scan: 0,
         extended: false,
         is_key_down: true,
+        mods: None,
     };
     sluice.hold_extra(MENU_MASK_ID, down, up_of(&down));
 }
@@ -235,7 +369,80 @@ fn reaches_now(front: Option<isize>) -> bool {
     })
 }
 
-/// The inputs that send `keys`, each with its `dwExtraInfo`.
+/// A modifier's key event the sluice sends itself around a key.
+fn modifier_event(vk: u16, down: bool) -> (HeldKey, usize) {
+    (
+        HeldKey {
+            vk,
+            scan: 0,
+            extended: modifier_extended(vk),
+            is_key_down: down,
+            mods: None,
+        },
+        REPLAY_EXTRA_INFO,
+    )
+}
+
+/// `batch` as it goes out when the system has the modifiers `now_down`
+/// down: each key-down that carries the modifiers it was typed with
+/// ([`HeldKey::mods`]) gets the missing ones pressed and the extra ones
+/// lifted around it, and they are put back right after it. Modifier events
+/// in the batch move the state along as they go out. A lifted Alt or Win
+/// gets a mask key first, so its release opens no menu.
+pub(crate) fn with_modifiers(batch: Vec<(HeldKey, usize)>, now_down: u8) -> Vec<(HeldKey, usize)> {
+    let mut running = now_down;
+    let mut out = Vec::with_capacity(batch.len());
+    for (key, extra) in batch {
+        // AltGr's phantom Ctrl comes and goes with its Right Alt: no
+        // modifier of its own.
+        if is_altgr_phantom_ctrl(key.vk, key.scan) {
+            out.push((key, extra));
+            continue;
+        }
+        if let Some(bit) = modifier_bit(key.vk) {
+            if key.is_key_down {
+                running |= bit;
+            } else {
+                running &= !bit;
+            }
+            out.push((key, extra));
+            continue;
+        }
+        let Some(want) = key.mods.filter(|want| key.is_key_down && *want != running) else {
+            out.push((key, extra));
+            continue;
+        };
+        let add = want & !running;
+        let lift = running & !want;
+        let bits = |set: u8| {
+            MODIFIER_VKS
+                .iter()
+                .copied()
+                .filter(move |vk| modifier_bit(*vk).is_some_and(|b| set & b != 0))
+        };
+        // Alt and Win lifted with nothing between: a mask key keeps their
+        // release from reading as a lone tap.
+        let menu = lift
+            & (modifier_bit(0xA4).unwrap_or(0)
+                | modifier_bit(0xA5).unwrap_or(0)
+                | modifier_bit(0x5B).unwrap_or(0)
+                | modifier_bit(0x5C).unwrap_or(0));
+        if menu != 0 {
+            out.push(modifier_event(MASK_VK, true));
+            out.push(modifier_event(MASK_VK, false));
+        }
+        out.extend(bits(lift).map(|vk| modifier_event(vk, false)));
+        out.extend(bits(add).map(|vk| modifier_event(vk, true)));
+        out.push((key, extra));
+        out.extend(bits(add).map(|vk| modifier_event(vk, false)));
+        out.extend(bits(lift).map(|vk| modifier_event(vk, true)));
+    }
+    out
+}
+
+/// The inputs that send `keys`, each with its `dwExtraInfo`. A Unicode
+/// character another program sent as a "packet" goes out as that
+/// character.
 pub(crate) fn key_inputs(keys: &[(HeldKey, usize)]) -> Vec<INPUT> {
     keys.iter()
         .map(|(k, extra)| {
@@ -246,11 +453,15 @@ pub(crate) fn key_inputs(keys: &[(HeldKey, usize)]) -> Vec<INPUT> {
             if !k.is_key_down {
                 flags |= KEYEVENTF_KEYUP;
             }
+            let packet = k.vk == VK_PACKET;
+            if packet {
+                flags |= KEYEVENTF_UNICODE;
+            }
             INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(k.vk),
+                        wVk: VIRTUAL_KEY(if packet { 0 } else { k.vk }),
                         wScan: k.scan as u16,
                         dwFlags: flags,
                         time: 0,
@@ -324,12 +535,14 @@ impl SluiceControl for WinSluiceControl {
     }
 
     fn open(&self, release: Release) {
-        // Let out under the lock: a key the hook judges meanwhile waits for
-        // it and then finds the sluice draining.
+        // Handed to the outbox under the lock, so the order stays the one
+        // handed out; sent after it, since the hook judges each event sent
+        // and takes this lock to do so.
         if let Some(mut s) = self.0.lock() {
             let out = s.open(release, Instant::now());
-            self.0.let_out_numbered(out);
+            self.0.push_numbered(out);
         }
+        self.0.flush();
         self.0.shared.wake.notify_all();
     }
 
@@ -366,8 +579,9 @@ impl SluiceControl for WinSluiceControl {
     fn open_to_mark(&self) {
         if let Some(mut s) = self.0.lock() {
             let out = s.open_to_mark(Instant::now());
-            self.0.let_out_numbered(out);
+            self.0.push_numbered(out);
         }
+        self.0.flush();
         self.0.shared.wake.notify_all();
     }
 
@@ -414,14 +628,26 @@ pub(crate) fn run_watcher(sluice: WinSluiceArc, running: Arc<AtomicBool>) {
         let mut wait = match s.next_deadline() {
             Some(due) if due <= now => {
                 let out = s.tick(now);
-                sluice.let_out_numbered(out);
+                sluice.push_numbered(out);
+                // Sent with the lock let go of ([`Outbox::flush`]).
+                drop(s);
+                sluice.flush();
+                let Some(again) = sluice.lock() else {
+                    return;
+                };
+                s = again;
                 continue;
             }
             Some(due) => (due - now).min(Duration::from_secs(1)),
             None => Duration::from_secs(1),
         };
         if sluice.outbox.waiting() > 0 {
-            sluice.let_out(Vec::new());
+            drop(s);
+            sluice.flush();
+            let Some(again) = sluice.lock() else {
+                return;
+            };
+            s = again;
             wait = wait.min(OUTBOX_AGAIN);
         }
         s = match sluice.shared.wake.wait_timeout(s, wait) {
@@ -430,6 +656,7 @@ pub(crate) fn run_watcher(sluice: WinSluiceArc, running: Arc<AtomicBool>) {
         };
     }
     let out = s.forget();
+    drop(s);
     sluice.let_out(
         out.into_iter()
             .map(|r| (key_of(r), REPLAY_EXTRA_INFO))
