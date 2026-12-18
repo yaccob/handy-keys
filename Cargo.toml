@@ -32,7 +32,6 @@ serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-log = "0.4"
 objc2 = "0.6"
 objc2-core-foundation = "0.3"
 objc2-core-graphics = { version = "0.3", features = ["CGEvent", "CGEventTypes", "CGEventSource", "CGRemoteOperation"] }

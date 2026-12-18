@@ -218,6 +218,12 @@ const FAR_OFF: f64 = 1.0e12;
 /// ([`Watch`]). A slower repeat waits twice its gap.
 const SILENT_AT_LEAST: Duration = Duration::from_secs(1);
 
+/// How long after a key watched was last heard it is still read where its
+/// readings count for nothing ([`Watch::worth_a_look`]): a press macOS
+/// hadn't taken in yet reads down at the next look; a key a program holds
+/// never does, and isn't read for ever.
+const READ_SILENT_FOR: Duration = Duration::from_secs(10);
+
 /// Whether what the HID system reads of a press can be believed: as its
 /// reading at the press found it, until a later reading finds the key down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,6 +268,9 @@ struct Watch {
     /// A modifier it fired with went up while it was repeating, readings
     /// not counting: its silence ends it.
     lifted: bool,
+    /// Its press came from the hardware: only then is a program's event of
+    /// the same key while it is held the program's, not the person's.
+    by_hardware: bool,
 }
 
 impl Watch {
@@ -270,6 +279,16 @@ impl Watch {
     fn silent_too_long(&self, now: Duration) -> bool {
         self.lifted
             && now.saturating_sub(self.heard_at) >= SILENT_AT_LEAST.max(self.gap.saturating_mul(2))
+    }
+
+    /// Whether a look at `now` may still end it: readings count, or its
+    /// silence ends it, or it was heard within [`READ_SILENT_FOR`], in which
+    /// a reading may still find it down. A key past that ends at its next
+    /// event, and the timer rests for it until then.
+    fn worth_a_look(&self, now: Duration) -> bool {
+        self.trust == Trust::Down
+            || self.lifted
+            || now.saturating_sub(self.heard_at) < READ_SILENT_FOR
     }
 }
 
@@ -291,10 +310,6 @@ fn look_at_watched(
                 Trust::Down => is_up(code),
                 Trust::Worthless if !is_up(code) => {
                     watch.trust = Trust::Down;
-                    log::debug!(
-                        "handy-keys: {:?} reads down at a later look: its reading up will be its key-up",
-                        keycode_to_key(code)
-                    );
                     false
                 }
                 Trust::Worthless => watch.silent_too_long(now),
@@ -370,18 +385,13 @@ fn note_reported(
         watch.gap = at.saturating_sub(watch.heard_at);
         watch.heard_at = at;
         watch.repeating = true;
+        ctx.wake_timer();
         return;
     }
     if fires && code < MOUSE_BUTTON_CODES {
+        // No log line here: it would tell when a key without a modifier
+        // (Space as a tap-through hotkey) was typed.
         let up = (ctx.key_is_up)(code);
-        log::debug!(
-            "handy-keys: {key:?} fired a hotkey and reads {}",
-            if up {
-                "up: its readings say nothing of this press"
-            } else {
-                "down: its reading up will be its key-up"
-            }
-        );
         ctx.watched.borrow_mut().insert(
             code,
             Watch {
@@ -391,6 +401,7 @@ fn note_reported(
                 gap: Duration::ZERO,
                 repeating: !fresh_press,
                 lifted: false,
+                by_hardware,
             },
         );
         ctx.arm_timer();
@@ -435,6 +446,9 @@ struct CallbackCtx {
     /// The keys and buttons reported down whose press came from the
     /// hardware.
     hardware_down: RefCell<HashSet<u16>>,
+    /// The keys a look counted as let go of while no key-up or fresh press
+    /// of theirs came since ([`CallbackCtx::of_a_press_let_go_of`]).
+    let_go_of: RefCell<HashSet<u16>>,
     /// The timer that reads [`CallbackCtx::watched`]: in the run loop and
     /// armed while a key is watched, out of it otherwise. `None` in most
     /// tests, which look themselves. Without it a lost key-up counts at the
@@ -726,7 +740,27 @@ impl CallbackCtx {
     fn programs_event_of_a_held_hotkey(&self, event: &CGEvent, code: u16) -> bool {
         !from_hardware(event)
             && self.hardware_down.borrow().contains(&code)
-            && self.watched.borrow().contains_key(&code)
+            && self
+                .watched
+                .borrow()
+                .get(&code)
+                .is_some_and(|watch| watch.by_hardware)
+    }
+
+    /// Whether a key event of `code` belongs to a press a look counted as
+    /// let go of ([`CallbackCtx::let_go_of`]): its repeats and its key-up
+    /// are reported to nobody, so a repeat doesn't fire its hotkey anew. A
+    /// fresh press is a new press.
+    fn of_a_press_let_go_of(&self, code: u16, phase: PressPhase) -> bool {
+        let mut let_go_of = self.let_go_of.borrow_mut();
+        match phase {
+            PressPhase::Down => {
+                let_go_of.remove(&code);
+                false
+            }
+            PressPhase::Repeat => let_go_of.contains(&code),
+            PressPhase::Up => let_go_of.remove(&code),
+        }
     }
 
     /// Whether a press of `code` is held back for a tap-through hotkey.
@@ -757,6 +791,24 @@ impl CallbackCtx {
         }
     }
 
+    /// A key watched was heard: the timer, resting since no look could end
+    /// anything ([`Watch::worth_a_look`]), reads again. A timer already
+    /// armed keeps its fire date, so repeats don't put the look off.
+    fn wake_timer(&self) {
+        if let Some(timer) = self.timer.get() {
+            // SAFETY: the timer lives as long as this context.
+            let timer = unsafe { timer.as_ref() };
+            let resting = CFRunLoop::current().is_none_or(|run_loop| {
+                !run_loop.contains_timer(Some(timer), unsafe {
+                    objc2_core_foundation::kCFRunLoopCommonModes
+                })
+            });
+            if resting {
+                self.arm_timer();
+            }
+        }
+    }
+
     /// Nothing is watched: the timer leaves the run loop, so an idle tap
     /// thread never wakes, and a run loop whose tap died has nothing left
     /// to run.
@@ -780,11 +832,12 @@ impl CallbackCtx {
         let Ok(state) = self.state.lock() else {
             return;
         };
+        let now = (self.now)();
         let lost = look_at_watched(
             &mut self.watched.borrow_mut(),
             self.key_is_up,
             |code| self.held_back(code),
-            (self.now)(),
+            now,
         );
         let modifiers = state.current_modifiers;
         for code in lost {
@@ -792,9 +845,14 @@ impl CallbackCtx {
                 let _ = state.event_sender.send(event);
             }
             self.hardware_down.borrow_mut().remove(&code);
+            self.let_go_of.borrow_mut().insert(code);
             self.lost_tap_through_key_up(code);
         }
-        let watching = !self.watched.borrow().is_empty();
+        let watching = self
+            .watched
+            .borrow()
+            .iter()
+            .any(|(&code, watch)| watch.worth_a_look(now) || self.held_back(code));
         drop(state);
         if watching {
             self.arm_timer();
@@ -1246,26 +1304,31 @@ unsafe extern "C-unwind" fn event_tap_callback(
                     }
                 }
 
-                if let Some(key) = key {
-                    let fires = ctx.fires_hotkey(&state, modifiers, key);
-                    note_reported(
-                        ctx,
-                        &state,
-                        cg_event,
+                // A repeat of a press a look counted as let go of is
+                // reported to nobody: the manager would fire its hotkey
+                // anew.
+                if !ctx.of_a_press_let_go_of(keycode, phase) {
+                    if let Some(key) = key {
+                        let fires = ctx.fires_hotkey(&state, modifiers, key);
+                        note_reported(
+                            ctx,
+                            &state,
+                            cg_event,
+                            modifiers,
+                            keycode,
+                            key,
+                            true,
+                            phase == PressPhase::Down,
+                            fires,
+                        );
+                    }
+                    let _ = state.event_sender.send(KeyEvent {
                         modifiers,
-                        keycode,
                         key,
-                        true,
-                        phase == PressPhase::Down,
-                        fires,
-                    );
+                        is_key_down: true,
+                        changed_modifier: None,
+                    });
                 }
-                let _ = state.event_sender.send(KeyEvent {
-                    modifiers,
-                    key,
-                    is_key_down: true,
-                    changed_modifier: None,
-                });
             }
             CGEventType::KeyUp => {
                 let keycode = CGEvent::integer_value_field(
@@ -1305,17 +1368,21 @@ unsafe extern "C-unwind" fn event_tap_callback(
                     follows_flush |= after;
                 }
 
-                if let Some(key) = key {
-                    note_reported(
-                        ctx, &state, cg_event, modifiers, keycode, key, false, false, false,
-                    );
+                // The key-up of a press a look counted as let go of was
+                // reported then already.
+                if !ctx.of_a_press_let_go_of(keycode, PressPhase::Up) {
+                    if let Some(key) = key {
+                        note_reported(
+                            ctx, &state, cg_event, modifiers, keycode, key, false, false, false,
+                        );
+                    }
+                    let _ = state.event_sender.send(KeyEvent {
+                        modifiers,
+                        key,
+                        is_key_down: false,
+                        changed_modifier: None,
+                    });
                 }
-                let _ = state.event_sender.send(KeyEvent {
-                    modifiers,
-                    key,
-                    is_key_down: false,
-                    changed_modifier: None,
-                });
             }
             CGEventType::FlagsChanged => {
                 let keycode = CGEvent::integer_value_field(
@@ -1366,6 +1433,7 @@ unsafe extern "C-unwind" fn event_tap_callback(
                     } else {
                         state.current_modifiers &= !modifier_bit;
                         modifier_lifted(&mut ctx.watched.borrow_mut(), modifier_bit);
+                        ctx.wake_timer();
                     }
 
                     // Re-derive modifiers after update (include FN from flags)
@@ -1550,6 +1618,7 @@ fn run_event_tap(
         reported: RefCell::new(ReportedDown::default()),
         watched: RefCell::new(HashMap::new()),
         hardware_down: RefCell::new(HashSet::new()),
+        let_go_of: RefCell::new(HashSet::new()),
         timer: Cell::new(None),
         key_is_up: hid_key_is_up,
         tap_through,
@@ -1817,6 +1886,7 @@ mod tests {
             reported: RefCell::new(ReportedDown::default()),
             watched: RefCell::new(HashMap::new()),
             hardware_down: RefCell::new(HashSet::new()),
+            let_go_of: RefCell::new(HashSet::new()),
             timer: Cell::new(None),
             key_is_up: test_key_is_up,
             tap_through: None,
@@ -1948,6 +2018,7 @@ mod tests {
             reported: RefCell::new(ReportedDown::default()),
             watched: RefCell::new(HashMap::new()),
             hardware_down: RefCell::new(HashSet::new()),
+            let_go_of: RefCell::new(HashSet::new()),
             timer: Cell::new(None),
             key_is_up: test_key_is_up,
             tap_through: None,
@@ -2434,6 +2505,139 @@ mod tests {
         .expect("test thread");
     }
 
+    /// The person's Return alone lost its key-up (Secure Input came on), so
+    /// the hardware holds it for the listener; a program then posts
+    /// Ctrl+Return (a Stream Deck, Keyboard Maestro): its key-up ends its
+    /// hotkey, and its next post is blocked and reported again.
+    #[test]
+    fn a_programs_hotkey_ends_at_its_own_key_up_after_a_lost_key_up_on_the_hardware() {
+        let (ctx, rx, _set) = timed_ctx(&["Ctrl+Return"]);
+        reads_up(&[VK_RETURN]);
+        send_key_at(&ctx, VK_RETURN, Down, CGEventFlags::empty(), 1_000, HW);
+        let _ = keys_reported(&rx);
+        for at in [2_000, 11_000] {
+            ctrl_at(&ctx, true, at);
+            let down = send_key_at(
+                &ctx,
+                VK_RETURN,
+                Down,
+                CGEventFlags::MaskControl,
+                at + 100,
+                PROGRAM,
+            );
+            let up = send_key_at(
+                &ctx,
+                VK_RETURN,
+                Up,
+                CGEventFlags::MaskControl,
+                at + 150,
+                PROGRAM,
+            );
+            ctrl_at(&ctx, false, at + 200);
+            look_at(&ctx, at + 5_000);
+            assert!(down && up, "blocked at {at}");
+            assert_eq!(
+                keys_reported(&rx),
+                vec![(Some(Key::Return), true), (Some(Key::Return), false)],
+                "at {at}"
+            );
+        }
+        reads_up(&[]);
+    }
+
+    /// Return's repeats stopped for a second after Ctrl's lift, so a look
+    /// counted it as let go of; its repeats that come after are reported to
+    /// nobody (the manager would fire Ctrl+Return anew), nor its key-up,
+    /// and a fresh press is a press again.
+    #[test]
+    fn a_repeat_after_a_look_let_go_of_its_key_fires_nothing() {
+        let (ctx, rx, _set) = ctrl_return_read_up(1_000);
+        send_key_at(
+            &ctx,
+            VK_RETURN,
+            Repeat,
+            CGEventFlags::MaskControl,
+            1_500,
+            HW,
+        );
+        ctrl_at(&ctx, false, 1_550);
+        let _ = keys_reported(&rx);
+        look_at(&ctx, 3_000);
+        assert_eq!(keys_reported(&rx), vec![(Some(Key::Return), false)]);
+        ctrl_at(&ctx, true, 3_100);
+        let blocked = send_key_at(
+            &ctx,
+            VK_RETURN,
+            Repeat,
+            CGEventFlags::MaskControl,
+            3_200,
+            HW,
+        );
+        send_key_at(&ctx, VK_RETURN, Up, CGEventFlags::MaskControl, 3_300, HW);
+        assert!(blocked, "still the blocked press");
+        assert_eq!(keys_reported(&rx), vec![]);
+        send_key_at(&ctx, VK_RETURN, Down, CGEventFlags::MaskControl, 4_000, HW);
+        assert_eq!(keys_reported(&rx), vec![(Some(Key::Return), true)]);
+        reads_up(&[]);
+    }
+
+    /// A key whose readings count for nothing (a program holds Ctrl+Return)
+    /// is read for ten seconds after it was last heard, then the timer
+    /// rests; a repeat or a modifier lifted wakes it.
+    #[test]
+    fn the_timer_rests_for_a_key_no_look_can_end() {
+        thread::spawn(|| {
+            let (ctx, _rx, _set) = timed_ctx(&["Ctrl+Return"]);
+            reads_up(&[VK_RETURN]);
+            let timer = new_watch_timer(&ctx as *const CallbackCtx as *mut c_void).expect("timer");
+            ctx.timer.set(Some(NonNull::from(&*timer)));
+            let rl = CFRunLoop::current().expect("run loop");
+            let mode = unsafe { objc2_core_foundation::kCFRunLoopDefaultMode };
+            ctrl_at(&ctx, true, 900);
+            send_key_at(
+                &ctx,
+                VK_RETURN,
+                Down,
+                CGEventFlags::MaskControl,
+                1_000,
+                PROGRAM,
+            );
+            look_at(&ctx, 10_900);
+            assert!(rl.contains_timer(Some(&timer), mode), "within ten seconds");
+            look_at(&ctx, 11_100);
+            assert!(!rl.contains_timer(Some(&timer), mode), "resting");
+            send_key_at(
+                &ctx,
+                VK_RETURN,
+                Repeat,
+                CGEventFlags::MaskControl,
+                12_000,
+                PROGRAM,
+            );
+            assert!(rl.contains_timer(Some(&timer), mode), "a repeat wakes it");
+            look_at(&ctx, 22_100);
+            assert!(!rl.contains_timer(Some(&timer), mode), "resting again");
+            ctrl_at(&ctx, false, 22_200);
+            assert!(
+                rl.contains_timer(Some(&timer), mode),
+                "Ctrl lifted while it repeats"
+            );
+            timer.invalidate();
+            reads_up(&[]);
+        })
+        .join()
+        .expect("test thread");
+    }
+
+    /// The listener writes no log line: one at a key's press would tell
+    /// when a key without a modifier was typed (Space as a tap-through
+    /// hotkey), whatever level it had.
+    #[test]
+    fn the_listener_logs_nothing() {
+        let source = include_str!("listener.rs");
+        assert!(!source.contains(concat!("log", "::")));
+    }
+
     unsafe extern "C-unwind" fn noop_port(
         _port: *mut CFMachPort,
         _msg: *mut c_void,
@@ -2740,6 +2944,7 @@ mod tests {
             reported: RefCell::new(ReportedDown::default()),
             watched: RefCell::new(HashMap::new()),
             hardware_down: RefCell::new(HashSet::new()),
+            let_go_of: RefCell::new(HashSet::new()),
             timer: Cell::new(None),
             key_is_up: test_key_is_up,
             tap_through: None,
@@ -2931,6 +3136,7 @@ mod tap_through_tests {
                 reported: RefCell::new(ReportedDown::default()),
                 watched: RefCell::new(HashMap::new()),
                 hardware_down: RefCell::new(HashSet::new()),
+                let_go_of: RefCell::new(HashSet::new()),
                 timer: Cell::new(None),
                 key_is_up: test_key_is_up,
                 tap_through: Some(MacTap {
