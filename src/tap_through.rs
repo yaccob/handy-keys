@@ -382,6 +382,32 @@ impl<E> TapThrough<E> {
         out
     }
 
+    /// A modifier key went down (`is_key_down`) or up while a press may be
+    /// held back. A combination ends when its main key goes up, so lifting
+    /// a modifier decides nothing, nor does pressing again one the hotkey
+    /// holds; any other modifier pressed begins another combination, and
+    /// the held-back press goes out ahead of it, as a tap.
+    ///
+    /// Only for a backend whose held-back events carry the modifiers they
+    /// came with (macOS): one that sends the bare key would hand the
+    /// application a key without the modifier it was typed with.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn on_modifier_change(
+        &mut self,
+        ts: Duration,
+        changed: Modifiers,
+        is_key_down: bool,
+    ) -> Outcome<E> {
+        let decides_nothing = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| !is_key_down || p.hotkey.modifiers.intersects(changed));
+        if decides_nothing {
+            return Outcome::undecided();
+        }
+        self.on_other_input(ts)
+    }
+
     /// The watcher's tick: a held-back press whose hold time is up is the
     /// hotkey's now.
     pub(crate) fn on_deadline(&mut self, now: Instant) -> Vec<TapEvent> {
@@ -404,10 +430,40 @@ impl<E> TapThrough<E> {
         self.pending.as_ref().map(|p| p.deadline)
     }
 
+    /// The key-up of `key_id` was lost (the macOS listener found the key
+    /// up without hearing it go up): a press decided as a hold on it ends.
+    /// A press still held back isn't asked about: the listener keeps
+    /// watching it until its hold time made it a hold, and ends that then.
+    /// Nothing to send: the key is up already.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn lost_key_up(&mut self, key_id: u32) -> Vec<TapEvent> {
+        self.passed.remove(&key_id);
+        match self.held.remove(&key_id) {
+            Some(hotkey) => vec![TapEvent {
+                hotkey,
+                phase: TapPhase::Released,
+            }],
+            None => Vec::new(),
+        }
+    }
+
+    /// Whether a press of `key_id` is held back, not yet decided.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn is_pending(&self, key_id: u32) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.key_id == key_id)
+    }
+
+    /// Whether a press of `key_id` is held back or decided as a hold.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, key_id: u32) -> bool {
+        self.held.contains_key(&key_id) || self.pending.as_ref().is_some_and(|p| p.key_id == key_id)
+    }
+
     /// Events may have been missed (macOS: the tap was disabled): a
     /// held-back press goes out as a tap, and the tapped presses are
     /// forgotten. A press decided as a hold stays one, so its key-up still
-    /// ends it; a missed key-up is settled by the key's next press.
+    /// ends it; a missed key-up is settled by the key's next press, or on
+    /// macOS once the key reads up ([`TapThrough::lost_key_up`]).
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn forget(&mut self, ts: Duration) -> Outcome<E> {
         let mut out = Outcome::undecided();
@@ -568,6 +624,24 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_key_up_ends_a_hold_once() {
+        let clock = Clock::new();
+        let mut tt = TapThrough::default();
+        down(&mut tt, &clock, 0);
+        assert!(tt.holds(SPACE));
+        assert_eq!(tt.on_deadline(clock.t0 + HOLD).len(), 1);
+        assert!(tt.holds(SPACE));
+        let ended = tt.lost_key_up(SPACE);
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].phase, TapPhase::Released);
+        assert_eq!(ended[0].hotkey, space());
+        assert!(!tt.holds(SPACE));
+        assert!(tt.lost_key_up(SPACE).is_empty());
+        // The key-up, should it still come, ends nothing more.
+        assert!(up(&mut tt, &clock, 900).events.is_empty());
+    }
+
+    #[test]
     fn a_press_is_held_back_and_reported_pressed() {
         let clock = Clock::new();
         let mut tt = TapThrough::default();
@@ -686,6 +760,72 @@ mod tests {
             vec!["down"]
         );
         assert_eq!(phases(&outcome), vec![TapPhase::Tapped]);
+    }
+
+    fn ctrl_space() -> Hotkey {
+        Hotkey::new(Modifiers::CTRL, Key::Space).unwrap()
+    }
+
+    fn ctrl_space_down(tt: &mut TapThrough<&'static str>, clock: &Clock) {
+        let (ts, now) = clock.at(0);
+        tt.on_key(
+            SPACE,
+            PressPart::Down,
+            Some((ctrl_space(), HOLD)),
+            ts,
+            now,
+            || "down",
+        );
+    }
+
+    /// A combination ends when its main key goes up: Ctrl lifted (and
+    /// pressed again) while Ctrl+Space is held back decides nothing; the
+    /// hold time still makes it the hotkey's, and Space's key-up ends it.
+    #[test]
+    fn a_hotkeys_own_modifier_lifted_and_pressed_again_decides_nothing() {
+        let clock = Clock::new();
+        let mut tt = TapThrough::default();
+        ctrl_space_down(&mut tt, &clock);
+        let outcome = tt.on_modifier_change(ms(60), Modifiers::CTRL_LEFT, false);
+        assert!(outcome.flush.is_none());
+        assert!(outcome.events.is_empty());
+        let outcome = tt.on_modifier_change(ms(120), Modifiers::CTRL_LEFT, true);
+        assert!(outcome.flush.is_none());
+        assert!(outcome.events.is_empty());
+        let outcome = tt.on_modifier_change(ms(180), Modifiers::CTRL_LEFT, false);
+        assert!(outcome.flush.is_none());
+        assert_eq!(
+            phases(&up(&mut tt, &clock, 900)),
+            vec![TapPhase::Held, TapPhase::Released]
+        );
+    }
+
+    /// Lifted before its hold time and released before it as well: still a
+    /// tap, whose held-back events go out then.
+    #[test]
+    fn a_modifier_lifted_first_then_a_short_press_is_a_tap() {
+        let clock = Clock::new();
+        let mut tt = TapThrough::default();
+        ctrl_space_down(&mut tt, &clock);
+        assert!(tt
+            .on_modifier_change(ms(40), Modifiers::CTRL_LEFT, false)
+            .flush
+            .is_none());
+        let outcome = up(&mut tt, &clock, 80);
+        assert_eq!(phases(&outcome), vec![TapPhase::Tapped]);
+        assert_eq!(outcome.flush.expect("flushed").events, vec!["down"]);
+    }
+
+    /// A modifier the hotkey doesn't hold, pressed while it is held back,
+    /// begins another combination: the press goes out first, as before.
+    #[test]
+    fn another_modifier_pressed_sends_the_held_back_press_first() {
+        let clock = Clock::new();
+        let mut tt = TapThrough::default();
+        ctrl_space_down(&mut tt, &clock);
+        let outcome = tt.on_modifier_change(ms(40), Modifiers::SHIFT_LEFT, true);
+        assert_eq!(phases(&outcome), vec![TapPhase::Tapped]);
+        assert!(outcome.flush.is_some());
     }
 
     #[test]

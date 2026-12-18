@@ -8,14 +8,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
-    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LBUTTON, VK_LCONTROL, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_MBUTTON, VK_RBUTTON, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -28,7 +29,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::error::Result;
 use crate::platform::state::{
-    release_events, stale_modifiers, swallow_modifier_event, BlockingHotkeys, RECONCILABLE,
+    forget_presses_back_on_our_desktop, hearing, release_events, reports_click, stale_modifiers,
+    swallow_modifier_event, BlockingHotkeys, FrontRights, Hearing, PressBlocking, PressPhase,
+    ReportedDown, RECONCILABLE,
 };
 use crate::tap_through::{
     self, Current, Flushed, Outcome, PressPart, TapConfig, TapPhase, TapReporter, TapShared,
@@ -69,6 +72,15 @@ fn press_part(down_keys: &mut HashSet<u16>, vk: u16, is_key_down: bool) -> Press
         PressPart::Down
     } else {
         PressPart::Repeat
+    }
+}
+
+/// [`PressBlocking`]'s name for a part of a press.
+fn press_phase(part: PressPart) -> PressPhase {
+    match part {
+        PressPart::Down => PressPhase::Down,
+        PressPart::Repeat => PressPhase::Repeat,
+        PressPart::Up => PressPhase::Up,
     }
 }
 
@@ -237,6 +249,32 @@ struct HookContext {
     tap_through: Option<WinTap>,
     /// Non-modifier keys down, to tell an autorepeat from a fresh press.
     down_keys: HashSet<u16>,
+    /// Blocking decisions per press of a non-modifier key: a press blocked
+    /// as a hotkey keeps its repeats and key-up blocked, and a press that
+    /// passed keeps its key-up passing, whatever the modifiers are by then.
+    /// Judged per event, the key-up of a hotkey's main key lifted after its
+    /// modifier reached the application alone, and the key-up of a key
+    /// pressed just before the modifier was swallowed, leaving it down in
+    /// the async key state.
+    presses: PressBlocking,
+    /// Keys and mouse buttons (by their virtual keys) reported down to the
+    /// manager, so that each is reported up where the hook can no longer
+    /// hear its key-up ([`end_unheard_presses`]), and a button's release is
+    /// reported whenever its press was. A key-up lost otherwise ends the
+    /// hotkey at the key's next key-up, a button's at its next press.
+    reported: ReportedDown<u16>,
+    /// Keys and buttons reported up while the hook couldn't hear them: what
+    /// comes of them until their key-up is reported to nobody, and blocked
+    /// or passed by its press as before, also once back on our desktop
+    /// ([`forget_presses_back_on_our_desktop`]).
+    ended: HashSet<u16>,
+    /// The hook heard nothing at the last look because another desktop
+    /// had the input (UAC, the lock screen): back on ours, every key not
+    /// ended was let go of meanwhile.
+    desktop_away: bool,
+    /// The window in front when the hook last heard a key or button event:
+    /// the hook hears there, whatever its program says ([`hearing`]).
+    heard_in: Option<isize>,
     /// Key events to send on after the hook returns (outside the borrow).
     replay: Vec<HeldKey>,
 }
@@ -407,8 +445,246 @@ fn reconcile_modifiers_in_context() {
             // for it being held any more, so trust the system alone here.
             ctx.swallowed_modifiers = Modifiers::empty();
             reconcile_modifiers(ctx);
+            end_unheard_presses(ctx);
+            ctx.desktop_away = true;
         }
     });
+}
+
+/// The hook can no longer hear the key-ups of what is held (another
+/// desktop has the input, or a window of a program at a higher integrity
+/// level is in front, [`hook_hears`]): each key and button reported down is
+/// reported up now, at once, whether it is still held or not, so no hotkey
+/// stays pressed behind a UAC prompt or an administrator's window. Until its
+/// key-up, what the hook still hears of it goes to nobody and keeps its
+/// press's blocking ([`HookContext::ended`]).
+fn end_unheard_presses(ctx: &mut HookContext) {
+    for (vk, event) in ctx.reported.release_all(ctx.current_modifiers) {
+        ctx.ended.insert(vk);
+        let _ = ctx.event_sender.send(event);
+    }
+}
+
+/// The hook hears our desktop again after another one had the input: every
+/// key held then and not ended was let go of there (a password typed, a
+/// prompt answered), so its press is forgotten; a key ended keeps its press
+/// until its key-up ([`forget_presses_back_on_our_desktop`]).
+fn back_on_our_desktop(ctx: &mut HookContext) {
+    ctx.desktop_away = false;
+    forget_presses_back_on_our_desktop(&mut ctx.down_keys, &mut ctx.presses, &ctx.ended);
+}
+
+/// How often the message loop asks whether the hook still hears the keys,
+/// while something is reported down.
+const HEARING_LOOK_EVERY: Duration = Duration::from_millis(100);
+
+/// The message loop's look: where something is reported down and the hook
+/// can't hear its key-up any more, it is reported up now; back on our
+/// desktop, the presses of before are forgotten. Taking this one call out
+/// of the loop leaves a lost key-up to the key's next key-up, as before.
+fn look_at_hearing() {
+    HOOK_CONTEXT.with(|cell| {
+        if let Some(ctx) = cell.borrow_mut().as_mut() {
+            if !ctx.reported.any() && !ctx.desktop_away {
+                return;
+            }
+            let heard_in = ctx.heard_in;
+            settle_hearing(ctx, hook_hears(heard_in));
+        }
+    });
+}
+
+/// What follows from `hearing` for what is reported down.
+fn settle_hearing(ctx: &mut HookContext, hearing: Hearing) {
+    match hearing {
+        Hearing::Yes => {
+            if ctx.desktop_away {
+                back_on_our_desktop(ctx);
+            }
+        }
+        Hearing::OtherDesktop => {
+            end_unheard_presses(ctx);
+            ctx.desktop_away = true;
+        }
+        Hearing::WindowAbove => end_unheard_presses(ctx),
+    }
+}
+
+/// Whether the hook hears the keys now ([`hearing`]), its last event having
+/// come while `heard_in` was in front.
+fn hook_hears(heard_in: Option<isize>) -> Hearing {
+    if !on_input_desktop() {
+        return Hearing::OtherDesktop;
+    }
+    let front = front_window();
+    hearing(true, front, heard_in, front_rights(), || {
+        front.is_some_and(refuses_our_messages)
+    })
+}
+
+/// The window in front, by its handle's value; `None` where there is none.
+fn front_window() -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    // SAFETY: no arguments; a null handle means no window in front.
+    let window = unsafe { GetForegroundWindow() };
+    (!window.is_invalid()).then_some(window.0 as isize)
+}
+
+/// Whether Windows refuses `window` a message from us (UIPI: its program is
+/// at a higher integrity level, as UIPI judges it): our own registered
+/// message ([`hearing_probe`]) posted to it fails with access denied. It
+/// refuses our hook its keys by the same rule. Any other failure (a window
+/// gone since) and a probe that couldn't be registered say nothing.
+fn refuses_our_messages(window: isize) -> bool {
+    use windows::Win32::Foundation::{E_ACCESSDENIED, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+    let Some(probe) = hearing_probe() else {
+        return false;
+    };
+    // SAFETY: the probe carries nothing; no window but one of this listener
+    // knows it, so any other ignores it.
+    let posted = unsafe {
+        PostMessageW(
+            HWND(window as *mut std::ffi::c_void),
+            probe,
+            WPARAM(0),
+            LPARAM(0),
+        )
+    };
+    // E_ACCESSDENIED is ERROR_ACCESS_DENIED as the windows crate gives it.
+    posted.is_err_and(|e| e.code() == E_ACCESSDENIED)
+}
+
+/// The message [`refuses_our_messages`] posts, registered once; `None`
+/// where it can't be registered. A registered message, unlike `WM_NULL`
+/// and the other messages below `WM_USER` that UIPI always lets through,
+/// is refused to a window above us unless its program allowed it.
+fn hearing_probe() -> Option<u32> {
+    use std::sync::OnceLock;
+    use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
+    static PROBE: OnceLock<u32> = OnceLock::new();
+    // SAFETY: a constant, NUL-terminated name.
+    let probe = *PROBE.get_or_init(|| unsafe {
+        RegisterWindowMessageW(windows::core::w!("handy-keys.hearing-probe"))
+    });
+    (probe != 0).then_some(probe)
+}
+
+/// Whether the desktop that gets the input is this thread's. One that can't
+/// be opened (the secure desktop) isn't.
+fn on_input_desktop() -> bool {
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
+        DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, UOI_NAME,
+    };
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+
+    fn name_of(desktop: windows::Win32::System::StationsAndDesktops::HDESK) -> Option<Vec<u16>> {
+        let mut name = [0u16; 128];
+        let mut needed = 0u32;
+        // SAFETY: the buffer is as long as said; the handle is valid.
+        unsafe {
+            GetUserObjectInformationW(
+                HANDLE(desktop.0),
+                UOI_NAME,
+                Some(name.as_mut_ptr().cast()),
+                std::mem::size_of_val(&name) as u32,
+                Some(&mut needed),
+            )
+        }
+        .ok()?;
+        let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        Some(name[..len].to_vec())
+    }
+
+    // SAFETY: the input desktop's handle is closed before returning; the
+    // thread's own needs no closing.
+    unsafe {
+        let Ok(input) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS)
+        else {
+            return false;
+        };
+        let input_name = name_of(input);
+        let _ = CloseDesktop(input);
+        let ours = GetThreadDesktop(GetCurrentThreadId())
+            .ok()
+            .and_then(name_of);
+        match (input_name, ours) {
+            (Some(input), Some(ours)) => input == ours,
+            // Named neither: nothing says it isn't ours.
+            _ => true,
+        }
+    }
+}
+
+/// What the process of the window in front says of its integrity level,
+/// against ours.
+fn front_rights() -> FrontRights {
+    use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    // SAFETY: every handle is checked before use and closed before returning;
+    // the pseudo-handle of GetCurrentProcess needs no closing.
+    unsafe {
+        let Ok(ours) = integrity_level(GetCurrentProcess()) else {
+            return FrontRights::Unknown;
+        };
+        let window = GetForegroundWindow();
+        if window.is_invalid() {
+            return FrontRights::Unknown;
+        }
+        let mut process_id = 0u32;
+        if GetWindowThreadProcessId(window, Some(&mut process_id)) == 0 {
+            return FrontRights::Unknown;
+        }
+        let theirs =
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id).and_then(|process| {
+                let level = integrity_level(process);
+                let _ = CloseHandle(process);
+                level
+            });
+        match theirs {
+            Ok(theirs) => FrontRights::Levels { ours, theirs },
+            Err(e) if e.code() == E_ACCESSDENIED => FrontRights::Refused,
+            Err(_) => FrontRights::Unknown,
+        }
+    }
+}
+
+/// The integrity level of `process` (`0x2000` for an ordinary program,
+/// `0x3000` for one run as administrator).
+///
+/// # Safety
+/// `process` must be a valid handle with `PROCESS_QUERY_LIMITED_INFORMATION`.
+unsafe fn integrity_level(process: HANDLE) -> windows::core::Result<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+        TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::OpenProcessToken;
+
+    let mut token = HANDLE::default();
+    OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
+    // A TOKEN_MANDATORY_LABEL followed by the SID it points to; a SID is at
+    // most 68 bytes. u64 elements keep the buffer aligned for the struct.
+    let mut buffer = [0u64; 16];
+    let mut written = 0u32;
+    let queried = GetTokenInformation(
+        token,
+        TokenIntegrityLevel,
+        Some(buffer.as_mut_ptr().cast()),
+        std::mem::size_of_val(&buffer) as u32,
+        &mut written,
+    );
+    let _ = CloseHandle(token);
+    queried?;
+    let sid = (*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+    let count = u32::from(*GetSidSubAuthorityCount(sid));
+    Ok(*GetSidSubAuthority(sid, count.saturating_sub(1)))
 }
 
 /// Wndproc for the watcher window. (The `windows` crate's DefWindowProcW is
@@ -575,6 +851,11 @@ pub(crate) fn spawn(
                 swallowed_modifiers: Modifiers::empty(),
                 tap_through,
                 down_keys: HashSet::new(),
+                presses: PressBlocking::default(),
+                reported: ReportedDown::default(),
+                ended: HashSet::new(),
+                desktop_away: false,
+                heard_in: None,
                 replay: Vec::new(),
             });
         });
@@ -616,6 +897,7 @@ pub(crate) fn spawn(
         // Message loop - required for low-level hooks to function.
         // Keep the short timeout so shutdown polling behavior remains unchanged.
         let mut msg = MSG::default();
+        let mut last_hearing_look = std::time::Instant::now();
         loop {
             // Check if we should stop
             if !thread_running.load(Ordering::SeqCst) {
@@ -629,6 +911,12 @@ pub(crate) fn spawn(
             }
             if outcome.reconcile {
                 reconcile_modifiers_in_context();
+            }
+            // While something is reported down: does the hook still hear
+            // its key-up? (A218: this call is the one place to take out.)
+            if last_hearing_look.elapsed() >= HEARING_LOOK_EVERY {
+                last_hearing_look = std::time::Instant::now();
+                look_at_hearing();
             }
             // The wndproc requests re-installs for messages that arrive via
             // SendMessage (dispatched inside PeekMessageW, never seen by the
@@ -699,6 +987,8 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         if let Some(ctx) = ctx_ref.as_mut() {
             // Extract key information from KBDLLHOOKSTRUCT
             let kb_struct = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            // A key event heard: the hook hears the window in front.
+            ctx.heard_in = front_window();
             let vk_code = kb_struct.vkCode as u16;
             let scan_code = kb_struct.scanCode;
             let is_extended = (kb_struct.flags.0 & LLKHF_EXTENDED.0) != 0;
@@ -813,6 +1103,10 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
 
                 if let Some(key) = map_key(vk_code, scan_code, is_extended) {
                     let part = press_part(&mut ctx.down_keys, vk_code, is_key_down);
+                    if let Some(block) = ended_key_event(ctx, vk_code, is_key_down) {
+                        should_block = block;
+                        return;
+                    }
                     let outcome = ctx.tap_through.as_ref().map(|tt| {
                         let matched = if part == PressPart::Down {
                             tap_through::lookup(&tt.hotkeys, ctx.current_modifiers, Some(key))
@@ -825,15 +1119,18 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                         Some(o) => (o.flush, o.current),
                         None => (None, Current::Undecided),
                     };
-                    // Regular key event
+                    // Regular key event: its press decides.
                     should_block = match current {
                         Current::Block => true,
                         Current::Pass => false,
-                        Current::Undecided => should_block_hotkey(
-                            &ctx.blocking_hotkeys,
-                            ctx.current_modifiers,
-                            Some(key),
-                        ),
+                        Current::Undecided => {
+                            let matches = should_block_hotkey(
+                                &ctx.blocking_hotkeys,
+                                ctx.current_modifiers,
+                                Some(key),
+                            );
+                            ctx.presses.decide(vk_code, press_phase(part), matches)
+                        }
                     };
                     if let Some(flushed) = flushed {
                         ctx.replay.extend(flushed.events);
@@ -852,6 +1149,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                         needs_mask = true;
                     }
 
+                    ctx.reported.note(vk_code, key, is_key_down);
                     let _ = ctx.event_sender.send(KeyEvent {
                         modifiers: ctx.current_modifiers,
                         key: Some(key),
@@ -919,19 +1217,18 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         let mut ctx_ref = ctx_cell.borrow_mut();
         if let Some(ctx) = ctx_ref.as_mut() {
             let mouse_struct = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            // A button event heard: the hook hears the window in front.
+            ctx.heard_in = front_window();
 
             // Stale modifiers must not gate button reporting (or decorate the
             // event), so reconcile before reading them.
             reconcile_modifiers(ctx);
 
-            // Only report left/right clicks when modifiers are held (to avoid noise)
-            let has_modifiers = !ctx.current_modifiers.is_empty();
-
             let (key, is_down) = match wparam.0 as u32 {
-                WM_LBUTTONDOWN if has_modifiers => (Some(Key::MouseLeft), true),
-                WM_LBUTTONUP if has_modifiers => (Some(Key::MouseLeft), false),
-                WM_RBUTTONDOWN if has_modifiers => (Some(Key::MouseRight), true),
-                WM_RBUTTONUP if has_modifiers => (Some(Key::MouseRight), false),
+                WM_LBUTTONDOWN => (Some(Key::MouseLeft), true),
+                WM_LBUTTONUP => (Some(Key::MouseLeft), false),
+                WM_RBUTTONDOWN => (Some(Key::MouseRight), true),
+                WM_RBUTTONUP => (Some(Key::MouseRight), false),
                 // Middle and X buttons always reported
                 WM_MBUTTONDOWN => (Some(Key::MouseMiddle), true),
                 WM_MBUTTONUP => (Some(Key::MouseMiddle), false),
@@ -962,22 +1259,9 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
             };
 
             if let Some(key) = key {
-                should_block =
-                    should_block_hotkey(&ctx.blocking_hotkeys, ctx.current_modifiers, Some(key));
-
-                // A blocked Win/Alt+click hides the click from the shell
-                // just like a blocked key, so the hold needs the same mask.
-                if needs_menu_mask(should_block, ctx.current_modifiers, ctx.menu_mask_sent) {
-                    ctx.menu_mask_sent = true;
-                    needs_mask = true;
-                }
-
-                let _ = ctx.event_sender.send(KeyEvent {
-                    modifiers: ctx.current_modifiers,
-                    key: Some(key),
-                    is_key_down: is_down,
-                    changed_modifier: None,
-                });
+                let (block, mask) = button_event(ctx, key, is_down);
+                should_block = block;
+                needs_mask = mask;
             }
         }
     });
@@ -992,6 +1276,85 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     } else {
         // Pass to next hook in chain
         CallNextHookEx(None, code, wparam, lparam)
+    }
+}
+
+/// A key event of `vk` that was reported up while the hook couldn't hear it
+/// ([`end_unheard_presses`]): its repeats and its key-up go to nobody and
+/// are blocked or passed by its press. Whether to block it; `None` for a
+/// key not ended so.
+fn ended_key_event(ctx: &mut HookContext, vk: u16, is_key_down: bool) -> Option<bool> {
+    if !ctx.ended.contains(&vk) {
+        return None;
+    }
+    let phase = if is_key_down {
+        PressPhase::Repeat
+    } else {
+        ctx.ended.remove(&vk);
+        PressPhase::Up
+    };
+    Some(ctx.presses.decide(vk, phase, false))
+}
+
+/// A mouse button's event: whether to block it, and whether the block needs
+/// the menu mask. Every press decides, reported or not, and its release
+/// follows it whatever the modifiers are by then: a click that passed keeps
+/// its release passing, one blocked as a hotkey keeps it blocked. Left and
+/// right clicks are reported only with a modifier held (to avoid noise),
+/// and the release of every click reported.
+fn button_event(ctx: &mut HookContext, key: Key, is_down: bool) -> (bool, bool) {
+    let vk = button_vk(key);
+    let phase = if is_down {
+        PressPhase::Down
+    } else {
+        PressPhase::Up
+    };
+    if ctx.ended.remove(&vk) && !is_down {
+        // Reported up while the hook couldn't hear it: its release goes to
+        // nobody and follows its press.
+        return (ctx.presses.decide(vk, phase, false), false);
+    }
+    let reported = !matches!(key, Key::MouseLeft | Key::MouseRight)
+        || reports_click(&ctx.reported, vk, is_down, ctx.current_modifiers);
+    let matches =
+        reported && should_block_hotkey(&ctx.blocking_hotkeys, ctx.current_modifiers, Some(key));
+    let should_block = ctx.presses.decide(vk, phase, matches);
+    if !reported {
+        return (should_block, false);
+    }
+    if is_down {
+        // A press of a button reported down: its release went missing, and
+        // is reported ahead of it.
+        if let Some(up) = ctx.reported.release(vk, ctx.current_modifiers) {
+            let _ = ctx.event_sender.send(up);
+        }
+    }
+    ctx.reported.note(vk, key, is_down);
+
+    // A blocked Win/Alt+click hides the click from the shell just like a
+    // blocked key, so the hold needs the same mask.
+    let needs_mask = needs_menu_mask(should_block, ctx.current_modifiers, ctx.menu_mask_sent);
+    if needs_mask {
+        ctx.menu_mask_sent = true;
+    }
+    let _ = ctx.event_sender.send(KeyEvent {
+        modifiers: ctx.current_modifiers,
+        key: Some(key),
+        is_key_down: is_down,
+        changed_modifier: None,
+    });
+    (should_block, needs_mask)
+}
+
+/// The virtual key of a mouse button, which [`ReportedDown`] and
+/// [`PressBlocking`] keep it by beside the keyboard's keys.
+fn button_vk(key: Key) -> u16 {
+    match key {
+        Key::MouseLeft => VK_LBUTTON.0,
+        Key::MouseRight => VK_RBUTTON.0,
+        Key::MouseMiddle => VK_MBUTTON.0,
+        Key::MouseX1 => VK_XBUTTON1.0,
+        _ => VK_XBUTTON2.0,
     }
 }
 
@@ -1057,6 +1420,19 @@ mod tests {
     fn clear_message_queue() {
         let mut msg = MSG::default();
         unsafe { while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {} }
+    }
+
+    /// The probe is a registered message, which UIPI refuses to a window
+    /// above us, not one below `WM_USER`, which it always lets through.
+    #[test]
+    fn the_hearing_probe_is_a_message_uipi_filters() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_USER;
+        let probe = hearing_probe().expect("registered");
+        assert!(
+            (0xC000..=0xFFFF).contains(&probe) && probe > WM_USER,
+            "{probe:#x}"
+        );
+        assert_eq!(hearing_probe(), Some(probe), "registered once");
     }
 
     #[test]
@@ -1318,6 +1694,11 @@ mod tests {
             swallowed_modifiers: Modifiers::empty(),
             tap_through: None,
             down_keys: HashSet::new(),
+            presses: PressBlocking::default(),
+            reported: ReportedDown::default(),
+            ended: HashSet::new(),
+            desktop_away: false,
+            heard_in: None,
             replay: Vec::new(),
         };
         reconcile_modifiers(&mut ctx);
@@ -1346,6 +1727,11 @@ mod tests {
             swallowed_modifiers: Modifiers::OPT_LEFT,
             tap_through: None,
             down_keys: HashSet::new(),
+            presses: PressBlocking::default(),
+            reported: ReportedDown::default(),
+            ended: HashSet::new(),
+            desktop_away: false,
+            heard_in: None,
             replay: Vec::new(),
         };
         reconcile_modifiers(&mut ctx);
@@ -1368,6 +1754,11 @@ mod tests {
             swallowed_modifiers: Modifiers::OPT_LEFT,
             tap_through: None,
             down_keys: HashSet::new(),
+            presses: PressBlocking::default(),
+            reported: ReportedDown::default(),
+            ended: HashSet::new(),
+            desktop_away: false,
+            heard_in: None,
             replay: Vec::new(),
         };
         reconcile_modifiers(&mut ctx);
@@ -1392,6 +1783,11 @@ mod tests {
                 swallowed_modifiers: Modifiers::OPT_LEFT,
                 tap_through: None,
                 down_keys: HashSet::new(),
+                presses: PressBlocking::default(),
+                reported: ReportedDown::default(),
+                ended: HashSet::new(),
+                desktop_away: false,
+                heard_in: None,
                 replay: Vec::new(),
             });
         });
@@ -1404,6 +1800,153 @@ mod tests {
         let release = rx.try_recv().expect("expected a synthetic release");
         assert_eq!(release.changed_modifier, Some(Modifiers::OPT_LEFT));
         assert!(!release.is_key_down);
+    }
+
+    fn blocking(hotkeys: &[crate::types::Hotkey]) -> BlockingHotkeys {
+        std::sync::Arc::new(std::sync::Mutex::new(hotkeys.iter().copied().collect()))
+    }
+
+    fn context(modifiers: Modifiers) -> (HookContext, mpsc::Receiver<KeyEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = HookContext {
+            event_sender: tx,
+            current_modifiers: modifiers,
+            blocking_hotkeys: None,
+            altgr_phantom_ctrl: false,
+            menu_mask_sent: false,
+            swallowed_modifiers: Modifiers::empty(),
+            tap_through: None,
+            down_keys: HashSet::new(),
+            presses: PressBlocking::default(),
+            reported: ReportedDown::default(),
+            ended: HashSet::new(),
+            desktop_away: false,
+            heard_in: None,
+            replay: Vec::new(),
+        };
+        (ctx, rx)
+    }
+
+    fn keys_of(rx: &mpsc::Receiver<KeyEvent>) -> Vec<(Key, bool)> {
+        rx.try_iter()
+            .filter_map(|e| e.key.map(|key| (key, e.is_key_down)))
+            .collect()
+    }
+
+    /// Ctrl+Return pressed and blocked, as the hook does it.
+    fn hold_ctrl_return(ctx: &mut HookContext) {
+        assert_eq!(press_part(&mut ctx.down_keys, 0x0D, true), PressPart::Down);
+        assert!(ctx.presses.decide(0x0D, PressPhase::Down, true));
+        ctx.reported.note(0x0D, Key::Return, true);
+    }
+
+    #[test]
+    fn session_reconcile_reports_every_key_held_as_up() {
+        // Ctrl+Return held when the screen locks: the secure desktop takes
+        // Return's key-up, so the manager hears it from the reconcile and
+        // ends the hotkey; back on our desktop Return's next key-down is a
+        // fresh press.
+        let (mut ctx, rx) = context(Modifiers::empty());
+        hold_ctrl_return(&mut ctx);
+        HOOK_CONTEXT.with(|cell| *cell.borrow_mut() = Some(ctx));
+        reconcile_modifiers_in_context();
+        let mut ctx = HOOK_CONTEXT
+            .with(|cell| cell.borrow_mut().take())
+            .expect("context set above");
+        assert_eq!(keys_of(&rx), vec![(Key::Return, false)]);
+        assert!(ctx.desktop_away);
+        settle_hearing(&mut ctx, Hearing::Yes);
+        assert!(!ctx.desktop_away);
+        assert!(ctx.presses.decided.is_empty());
+        assert!(ctx.ended.is_empty());
+        assert_eq!(press_part(&mut ctx.down_keys, 0x0D, true), PressPart::Down);
+    }
+
+    #[test]
+    fn a_window_above_us_ends_what_is_held_at_once() {
+        // Ctrl+Return held when a window run as administrator comes to the
+        // front: the hotkey ends now, though Return may still be down.
+        let (mut ctx, rx) = context(Modifiers::CTRL_LEFT);
+        hold_ctrl_return(&mut ctx);
+        settle_hearing(&mut ctx, Hearing::WindowAbove);
+        assert_eq!(keys_of(&rx), vec![(Key::Return, false)]);
+        assert!(!ctx.reported.any());
+        // Asked again while the window stays: nothing more.
+        settle_hearing(&mut ctx, Hearing::WindowAbove);
+        assert!(keys_of(&rx).is_empty());
+        // Back in an ordinary window with Return still held: its repeats
+        // stay blocked and go to nobody, and so does its key-up.
+        settle_hearing(&mut ctx, Hearing::Yes);
+        assert_eq!(
+            press_part(&mut ctx.down_keys, 0x0D, true),
+            PressPart::Repeat
+        );
+        assert_eq!(ended_key_event(&mut ctx, 0x0D, true), Some(true));
+        assert_eq!(ended_key_event(&mut ctx, 0x0D, true), Some(true));
+        assert_eq!(press_part(&mut ctx.down_keys, 0x0D, false), PressPart::Up);
+        assert_eq!(ended_key_event(&mut ctx, 0x0D, false), Some(true));
+        assert!(keys_of(&rx).is_empty());
+        // Its next press is the person's again.
+        assert_eq!(ended_key_event(&mut ctx, 0x0D, true), None);
+        assert_eq!(press_part(&mut ctx.down_keys, 0x0D, true), PressPart::Down);
+    }
+
+    #[test]
+    fn a_click_held_when_the_hook_goes_deaf_ends_and_its_release_goes_nowhere() {
+        let (mut ctx, rx) = context(Modifiers::CTRL_LEFT);
+        ctx.blocking_hotkeys = Some(blocking(&[crate::types::Hotkey::new(
+            Modifiers::CTRL,
+            Key::MouseRight,
+        )
+        .expect("hotkey")]));
+        assert!(button_event(&mut ctx, Key::MouseRight, true).0);
+        assert_eq!(keys_of(&rx), vec![(Key::MouseRight, true)]);
+        settle_hearing(&mut ctx, Hearing::OtherDesktop);
+        assert_eq!(keys_of(&rx), vec![(Key::MouseRight, false)]);
+        // Its release, should it still come: blocked as its press was, and
+        // reported to nobody.
+        assert!(button_event(&mut ctx, Key::MouseRight, false).0);
+        assert!(keys_of(&rx).is_empty());
+    }
+
+    #[test]
+    fn every_press_of_a_button_decides_its_release() {
+        // Ctrl+right click blocked as a hotkey, its release lost; later an
+        // ordinary click without Ctrl: its press and its release pass.
+        let (mut ctx, rx) = context(Modifiers::CTRL_LEFT);
+        ctx.blocking_hotkeys = Some(blocking(&[crate::types::Hotkey::new(
+            Modifiers::CTRL,
+            Key::MouseRight,
+        )
+        .expect("hotkey")]));
+        assert!(button_event(&mut ctx, Key::MouseRight, true).0);
+        ctx.current_modifiers = Modifiers::empty();
+        assert!(!button_event(&mut ctx, Key::MouseRight, true).0);
+        assert!(!button_event(&mut ctx, Key::MouseRight, false).0);
+        // Dragging with the left button, Ctrl pressed meanwhile (copy), the
+        // button let go of: its release passes, as its press did.
+        ctx.blocking_hotkeys = Some(blocking(&[crate::types::Hotkey::new(
+            Modifiers::CTRL,
+            Key::MouseLeft,
+        )
+        .expect("hotkey")]));
+        assert!(!button_event(&mut ctx, Key::MouseLeft, true).0);
+        ctx.current_modifiers = Modifiers::CTRL_LEFT;
+        assert!(!button_event(&mut ctx, Key::MouseLeft, false).0);
+        let _ = keys_of(&rx);
+    }
+
+    #[test]
+    fn a_main_key_lifted_after_its_modifier_follows_its_press() {
+        // The press decides: Ctrl+Space blocked keeps Space's key-up after
+        // Ctrl blocked; Space pressed just before Ctrl passes its key-up.
+        let mut p = PressBlocking::default();
+        assert!(p.decide(0x20, press_phase(PressPart::Down), true));
+        assert!(p.decide(0x20, press_phase(PressPart::Repeat), false));
+        assert!(p.decide(0x20, press_phase(PressPart::Up), false));
+        assert!(!p.decide(0x20, press_phase(PressPart::Down), false));
+        assert!(p.decide(0x20, press_phase(PressPart::Repeat), true));
+        assert!(!p.decide(0x20, press_phase(PressPart::Up), true));
     }
 
     #[test]

@@ -62,8 +62,8 @@ use evdev::{
 };
 
 use crate::error::{Error, Result};
-use crate::platform::state::{release_events, stale_modifiers, RECONCILABLE};
-use crate::platform::state::{BlockingHotkeys, ListenerState};
+use crate::platform::state::{release_events, reports_click, stale_modifiers, RECONCILABLE};
+use crate::platform::state::{BlockingHotkeys, ListenerState, ReportedDown};
 use crate::tap_through::{
     self, Current, Flushed, KeyRepeat, PressPart, TapConfig, TapPhase, TapReporter, TapShared,
     TapThroughHotkeys,
@@ -139,6 +139,11 @@ struct LinuxState {
     /// Tapped keys to send on through another device's clone than the one
     /// being drained (two keyboards at once); sent after the drain.
     cross_replay: Vec<(PathBuf, Vec<InputEvent>)>,
+    /// Non-modifier keys reported down to the manager: a key a keyboard
+    /// took with it when it went away, or whose key-up a SYN_DROPPED lost,
+    /// is reported up at the next reconciliation, since the manager ends a
+    /// hotkey only when its main key goes up.
+    reported: ReportedDown<u16>,
 }
 
 /// The listener's part of tap-through hotkeys. A held-back event is kept as
@@ -278,6 +283,7 @@ pub(crate) fn spawn(
         blocked_modifiers: Modifiers::empty(),
         tap,
         cross_replay: Vec::new(),
+        reported: ReportedDown::default(),
     };
     // Adopt modifiers physically held right now (e.g. the listener was
     // started from a hotkey press) so they ride along on the next event.
@@ -584,6 +590,19 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+/// Every key held on any open device right now (EVIOCGKEY); `None` where a
+/// device's state can't be read, so that nothing is taken for up.
+fn held_keys(devices: &[OpenDevice]) -> Option<evdev::AttributeSet<KeyCode>> {
+    let mut held = evdev::AttributeSet::<KeyCode>::new();
+    for device in devices {
+        let keys = device.dev.get_key_state().ok()?;
+        for key in keys.iter() {
+            held.insert(key);
+        }
+    }
+    Some(held)
+}
+
 /// Snapshot which tracked modifier keys are physically held right now,
 /// per the kernel's own key state (EVIOCGKEY), across all open devices.
 fn physical_modifiers(devices: &[OpenDevice]) -> Modifiers {
@@ -605,7 +624,32 @@ fn physical_modifiers(devices: &[OpenDevice]) -> Modifiers {
 /// Stale modifiers are cleared with synthetic release events so consumers
 /// tracking press/release state recover; missed presses are adopted
 /// silently and ride along on the next real event.
+#[cfg(test)]
 fn reconcile_modifiers(state: &mut LinuxState, physical: Modifiers) {
+    reconcile(state, physical, |_| true);
+}
+
+/// Reconcile tracked modifiers and the keys reported down against the
+/// kernel's key state: `physical` modifiers held, and whether the key of an
+/// evdev code is held on any open device (`key_held`).
+///
+/// A key reported down and no longer held anywhere gets a synthetic key-up,
+/// ahead of the modifiers' releases, so the manager ends its hotkey as if
+/// its main key had gone up.
+fn reconcile(state: &mut LinuxState, physical: Modifiers, mut key_held: impl FnMut(u16) -> bool) {
+    let modifiers = state.listener.current_modifiers;
+    for event in state
+        .reported
+        .release_where(modifiers, |code| !key_held(code))
+    {
+        let _ = state.listener.event_sender.send(event);
+    }
+    state.blocked_keys.retain(|code| key_held(code.code()));
+    reconcile_tracked_modifiers(state, physical);
+}
+
+/// The modifiers' half of [`reconcile`].
+fn reconcile_tracked_modifiers(state: &mut LinuxState, physical: Modifiers) {
     for event in release_events(
         state.listener.current_modifiers,
         stale_modifiers(state.listener.current_modifiers, physical),
@@ -720,7 +764,11 @@ fn run_loop(
         }
 
         if needs_reconcile {
-            reconcile_modifiers(&mut state, physical_modifiers(&devices));
+            let held = held_keys(&devices);
+            reconcile(&mut state, physical_modifiers(&devices), |code| {
+                held.as_ref()
+                    .is_none_or(|keys| keys.contains(KeyCode::new(code)))
+            });
         }
     }
 }
@@ -1026,13 +1074,20 @@ fn process_key_inner(
     };
 
     // Only report left/right clicks when modifiers are held, to avoid
-    // noise (same rule as the macOS and Windows listeners).
+    // noise, and the release of every click reported (same rule as the
+    // macOS and Windows listeners).
     if matches!(key, Key::MouseLeft | Key::MouseRight)
-        && state.listener.current_modifiers.is_empty()
+        && !reports_click(
+            &state.reported,
+            code.code(),
+            is_key_down,
+            state.listener.current_modifiers,
+        )
     {
         return block;
     }
 
+    state.reported.note(code.code(), key, is_key_down);
     let _ = state.listener.event_sender.send(KeyEvent {
         modifiers: state.listener.current_modifiers,
         key: Some(key),
@@ -1168,6 +1223,7 @@ mod tests {
             blocked_modifiers: Modifiers::empty(),
             tap: None,
             cross_replay: Vec::new(),
+            reported: ReportedDown::default(),
         };
         (state, rx, blocking)
     }
@@ -1376,6 +1432,26 @@ mod tests {
         assert_eq!(event.modifiers, Modifiers::SHIFT_LEFT);
     }
 
+    /// Ctrl+right click held, Ctrl lifted first: the button's release is
+    /// still reported, so the hotkey on it ends with the button.
+    #[test]
+    fn a_click_whose_modifier_went_up_first_reports_its_release() {
+        let (mut state, rx) = state_and_receiver();
+        process_key(&mut state, KeyCode::KEY_LEFTCTRL, KEY_PRESSED);
+        process_key(&mut state, KeyCode::BTN_RIGHT, KEY_PRESSED);
+        process_key(&mut state, KeyCode::KEY_LEFTCTRL, KEY_RELEASED);
+        let _: Vec<_> = rx.try_iter().collect();
+        process_key(&mut state, KeyCode::BTN_RIGHT, KEY_RELEASED);
+        let event = recv_event(&rx);
+        assert_eq!(event.key, Some(Key::MouseRight));
+        assert!(!event.is_key_down);
+        assert_eq!(event.modifiers, Modifiers::empty());
+        // A click alone afterwards is noise again.
+        process_key(&mut state, KeyCode::BTN_RIGHT, KEY_PRESSED);
+        process_key(&mut state, KeyCode::BTN_RIGHT, KEY_RELEASED);
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn side_mouse_buttons_always_report() {
         let (mut state, rx) = state_and_receiver();
@@ -1512,6 +1588,30 @@ mod tests {
             KeyCode::KEY_LEFTMETA,
             KEY_RELEASED
         ));
+    }
+
+    /// Ctrl+Return held on a keyboard that goes away: its key-up never
+    /// comes, so the reconciliation reports Return up (the manager ends a
+    /// hotkey only when its main key goes up), once, ahead of Ctrl's.
+    #[test]
+    fn reconcile_reports_a_key_no_longer_held_as_up() {
+        let (mut state, rx) = state_and_receiver();
+        process_key(&mut state, KeyCode::KEY_LEFTCTRL, KEY_PRESSED);
+        process_key(&mut state, KeyCode::KEY_ENTER, KEY_PRESSED);
+        process_key(&mut state, KeyCode::KEY_TAB, KEY_PRESSED);
+        let _: Vec<_> = rx.try_iter().collect();
+        let tab = KeyCode::KEY_TAB.code();
+        reconcile(&mut state, Modifiers::empty(), |code| code == tab);
+        let events: Vec<_> = rx.try_iter().map(|e| (e.key, e.is_key_down)).collect();
+        assert_eq!(events[0], (Some(Key::Return), false));
+        assert!(events[1..].iter().all(|(key, _)| key.is_none()));
+        reconcile(&mut state, Modifiers::empty(), |code| code == tab);
+        assert!(rx.try_iter().all(|e| e.key.is_none()));
+        // A key that went up by itself is not reported again.
+        process_key(&mut state, KeyCode::KEY_TAB, KEY_RELEASED);
+        let _: Vec<_> = rx.try_iter().collect();
+        reconcile(&mut state, Modifiers::empty(), |_| false);
+        assert_eq!(rx.try_iter().count(), 0);
     }
 
     #[test]

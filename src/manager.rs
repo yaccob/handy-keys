@@ -23,6 +23,12 @@ struct ManagerState {
     tap_through: HashSet<HotkeyId>,
 }
 
+/// Whether the listener reports `key`'s key-up when the key goes up. Not
+/// Caps Lock on macOS, whose events say only whether its lock is on.
+fn reports_its_key_up(key: Key) -> bool {
+    !(cfg!(target_os = "macos") && key == Key::CapsLock)
+}
+
 impl ManagerState {
     fn new() -> Self {
         Self {
@@ -63,11 +69,39 @@ impl ManagerState {
             .collect()
     }
 
-    /// Process a key event and return any matching hotkey events
+    /// Process a key event and return any matching hotkey events.
+    ///
+    /// A hotkey with a main key ends when that key goes up, on every
+    /// platform alike: lifting one of its modifiers first changes nothing,
+    /// nor does pressing it again, and while the main key stays down its
+    /// autorepeats press no hotkey, whatever the modifiers have become.
+    /// A hotkey of modifiers alone has no main key and ends as soon as its
+    /// modifiers no longer match.
+    ///
+    /// A main key's lost key-up (a secure desktop, a keyboard unplugged)
+    /// is the listener's to settle ([`crate::platform::state::ReportedDown`]):
+    /// it reports a key-up for a key it finds up or can no longer hear, and
+    /// the key's next key-up ends the hotkey anyway. A tap-through hotkey's
+    /// hold follows its own state's reports.
+    ///
+    /// On macOS Caps Lock is reported as its lock's state, so its "key-up"
+    /// is its next press: a hotkey on it ends as well once its modifiers no
+    /// longer match ([`reports_its_key_up`]).
     fn process_event(&mut self, event: &KeyEvent) -> Vec<HotkeyEvent> {
         let mut results = Vec::new();
 
         if event.is_key_down {
+            // A key-down of a main key whose hotkey is pressed is its
+            // autorepeat (or a press whose key-up was lost): nothing new.
+            let main_key_held = event.key.is_some()
+                && self.pressed_hotkeys.iter().any(|id| {
+                    self.hotkeys
+                        .get(id)
+                        .is_some_and(|hotkey| hotkey.key == event.key)
+                });
+            if main_key_held {
+                return results;
+            }
             // Check for hotkeys that should be pressed
             let to_press: Vec<HotkeyId> = self
                 .hotkeys
@@ -89,20 +123,30 @@ impl ManagerState {
                 });
             }
         } else {
-            // Check for hotkeys that should be released
-            // A hotkey is released when its key is released, or — for modifier
-            // events — when the modifiers no longer match. A modifier event
-            // (key == None) whose modifiers still match must not release a
-            // modifier-only hotkey (e.g. tapping Shift while a Cmd-only hotkey
-            // is held).
+            // A hotkey with a main key is released by that key's key-up
+            // alone; a modifier-only hotkey once a modifier event leaves
+            // its modifiers unmatched. A modifier event whose modifiers
+            // still match must not release a modifier-only hotkey (e.g.
+            // tapping Shift while a Cmd-only hotkey is held).
             let to_release: Vec<HotkeyId> = self
                 .hotkeys
                 .iter()
                 .filter(|(&id, hotkey)| {
                     self.pressed_hotkeys.contains(&id)
                         && !self.tap_through.contains(&id)
-                        && ((event.key.is_some() && hotkey.key == event.key)
-                            || (event.key.is_none() && !hotkey.modifiers.matches(event.modifiers)))
+                        && match hotkey.key {
+                            Some(main_key) if reports_its_key_up(main_key) => {
+                                event.key == Some(main_key)
+                            }
+                            Some(main_key) => {
+                                event.key == Some(main_key)
+                                    || (event.key.is_none()
+                                        && !hotkey.modifiers.matches(event.modifiers))
+                            }
+                            None => {
+                                event.key.is_none() && !hotkey.modifiers.matches(event.modifiers)
+                            }
+                        }
                 })
                 .map(|(&id, _)| id)
                 .collect();
@@ -719,7 +763,7 @@ mod tests {
         }
 
         #[test]
-        fn modifier_release_triggers_hotkey_release() {
+        fn a_modifier_released_first_ends_nothing_until_the_main_key_goes_up() {
             let mut state = ManagerState::new();
             let hotkey = Hotkey::new(Modifiers::CMD, Key::K).unwrap();
             let id = HotkeyId(0);
@@ -730,13 +774,213 @@ mod tests {
             state.process_event(&event);
             assert!(state.pressed_hotkeys.contains(&id));
 
-            // Release Cmd (while K is still held) - modifier event
+            // Release Cmd (while K is still held): the combination goes on.
             let event = make_modifier_event(Modifiers::empty(), false, Modifiers::CMD_LEFT);
-            let results = state.process_event(&event);
+            assert!(state.process_event(&event).is_empty());
+            assert!(state.pressed_hotkeys.contains(&id));
 
+            // K's autorepeat without Cmd presses nothing.
+            let event = make_key_event(Modifiers::empty(), Some(Key::K), true);
+            assert!(state.process_event(&event).is_empty());
+
+            // K goes up: now it ends.
+            let event = make_key_event(Modifiers::empty(), Some(Key::K), false);
+            let results = state.process_event(&event);
             assert_eq!(results.len(), 1);
             assert_eq!(results[0].state, HotkeyState::Released);
             assert!(!state.pressed_hotkeys.contains(&id));
+        }
+
+        /// Both orders of lifting Ctrl+Enter end it in the same way: with
+        /// Enter's key-up, and with nothing before it.
+        #[test]
+        fn both_orders_of_lifting_end_at_the_main_key() {
+            for ctrl_first in [true, false] {
+                let mut state = ManagerState::new();
+                let hotkey = Hotkey::new(Modifiers::CTRL, Key::Return).unwrap();
+                let id = HotkeyId(0);
+                state.hotkeys.insert(id, hotkey);
+                let mut seen = Vec::new();
+                let mut feed = |state: &mut ManagerState, e: KeyEvent| {
+                    seen.push(
+                        state
+                            .process_event(&e)
+                            .into_iter()
+                            .map(|h| (h.id, h.state))
+                            .collect::<Vec<_>>(),
+                    );
+                };
+                feed(
+                    &mut state,
+                    make_modifier_event(Modifiers::CTRL_LEFT, true, Modifiers::CTRL_LEFT),
+                );
+                feed(
+                    &mut state,
+                    make_key_event(Modifiers::CTRL_LEFT, Some(Key::Return), true),
+                );
+                if ctrl_first {
+                    feed(
+                        &mut state,
+                        make_modifier_event(Modifiers::empty(), false, Modifiers::CTRL_LEFT),
+                    );
+                    feed(
+                        &mut state,
+                        make_key_event(Modifiers::empty(), Some(Key::Return), false),
+                    );
+                } else {
+                    feed(
+                        &mut state,
+                        make_key_event(Modifiers::CTRL_LEFT, Some(Key::Return), false),
+                    );
+                    feed(
+                        &mut state,
+                        make_modifier_event(Modifiers::empty(), false, Modifiers::CTRL_LEFT),
+                    );
+                }
+                let ends: Vec<_> = seen.concat();
+                assert_eq!(
+                    ends,
+                    vec![(id, HotkeyState::Pressed), (id, HotkeyState::Released)],
+                    "ctrl first: {ctrl_first}"
+                );
+                // The release came with Enter's key-up in both orders.
+                let at = if ctrl_first { 3 } else { 2 };
+                assert_eq!(seen[at], vec![(id, HotkeyState::Released)]);
+            }
+        }
+
+        /// Ctrl+Caps Lock: on macOS Caps Lock's "key-up" is its next press,
+        /// so the hotkey ends with Ctrl too; elsewhere with Caps Lock alone.
+        #[test]
+        fn caps_lock_ends_with_its_modifier_where_its_key_up_is_a_toggle() {
+            let mut state = ManagerState::new();
+            let hotkey = Hotkey::new(Modifiers::CTRL, Key::CapsLock).unwrap();
+            let id = HotkeyId(0);
+            state.hotkeys.insert(id, hotkey);
+            let down = make_key_event(Modifiers::CTRL_LEFT, Some(Key::CapsLock), true);
+            assert_eq!(state.process_event(&down).len(), 1);
+            let ctrl_up = make_modifier_event(Modifiers::empty(), false, Modifiers::CTRL_LEFT);
+            let ended = state.process_event(&ctrl_up);
+            if cfg!(target_os = "macos") {
+                assert_eq!(ended.len(), 1);
+                assert_eq!(ended[0].state, HotkeyState::Released);
+            } else {
+                assert!(ended.is_empty());
+                let up = make_key_event(Modifiers::empty(), Some(Key::CapsLock), false);
+                assert_eq!(state.process_event(&up)[0].state, HotkeyState::Released);
+            }
+            assert!(state.pressed_hotkeys.is_empty());
+        }
+
+        /// Lifting the modifier and pressing it again while the main key
+        /// stays down neither ends the hotkey nor presses it again.
+        #[test]
+        fn a_modifier_lifted_and_pressed_again_changes_nothing() {
+            let mut state = ManagerState::new();
+            let hotkey = Hotkey::new(Modifiers::CTRL, Key::Return).unwrap();
+            let id = HotkeyId(0);
+            state.hotkeys.insert(id, hotkey);
+            let down = make_key_event(Modifiers::CTRL_LEFT, Some(Key::Return), true);
+            assert_eq!(state.process_event(&down).len(), 1);
+            for _ in 0..3 {
+                let up = make_modifier_event(Modifiers::empty(), false, Modifiers::CTRL_LEFT);
+                assert!(state.process_event(&up).is_empty());
+                let again = make_modifier_event(Modifiers::CTRL_LEFT, true, Modifiers::CTRL_LEFT);
+                assert!(state.process_event(&again).is_empty());
+                // The autorepeat that matches again presses nothing new.
+                assert!(state.process_event(&down).is_empty());
+            }
+            let up = make_key_event(Modifiers::CTRL_LEFT, Some(Key::Return), false);
+            assert_eq!(state.process_event(&up).len(), 1);
+            assert!(state.pressed_hotkeys.is_empty());
+        }
+
+        /// While Ctrl+Space is held with Ctrl lifted, Space's autorepeat is
+        /// no press of a hotkey on Space alone.
+        #[test]
+        fn the_main_keys_repeat_presses_no_other_hotkey_on_it() {
+            let mut state = ManagerState::new();
+            let ctrl_space = Hotkey::new(Modifiers::CTRL, Key::Space).unwrap();
+            let space = Hotkey::new(Modifiers::empty(), Key::Space).unwrap();
+            state.hotkeys.insert(HotkeyId(0), ctrl_space);
+            state.hotkeys.insert(HotkeyId(1), space);
+            let down = make_key_event(Modifiers::CTRL_LEFT, Some(Key::Space), true);
+            assert_eq!(state.process_event(&down)[0].id, HotkeyId(0));
+            let ctrl_up = make_modifier_event(Modifiers::empty(), false, Modifiers::CTRL_LEFT);
+            assert!(state.process_event(&ctrl_up).is_empty());
+            let repeat = make_key_event(Modifiers::empty(), Some(Key::Space), true);
+            assert!(state.process_event(&repeat).is_empty());
+            let up = make_key_event(Modifiers::empty(), Some(Key::Space), false);
+            let results = state.process_event(&up);
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].id, HotkeyId(0));
+            // The next press of Space alone is Space's.
+            assert_eq!(state.process_event(&repeat)[0].id, HotkeyId(1));
+        }
+
+        /// Ctrl+Enter and Tab held together: each ends with its own main
+        /// key, whatever order the keys go up in.
+        #[test]
+        fn two_hotkeys_held_together_end_by_their_main_keys() {
+            #[derive(Clone, Copy, Debug)]
+            enum Up {
+                Ctrl,
+                Enter,
+                Tab,
+            }
+            let orders = [
+                [Up::Ctrl, Up::Enter, Up::Tab],
+                [Up::Ctrl, Up::Tab, Up::Enter],
+                [Up::Enter, Up::Ctrl, Up::Tab],
+                [Up::Enter, Up::Tab, Up::Ctrl],
+                [Up::Tab, Up::Ctrl, Up::Enter],
+                [Up::Tab, Up::Enter, Up::Ctrl],
+            ];
+            for order in orders {
+                let mut state = ManagerState::new();
+                let ctrl_enter = HotkeyId(0);
+                let tab = HotkeyId(1);
+                state.hotkeys.insert(
+                    ctrl_enter,
+                    Hotkey::new(Modifiers::CTRL, Key::Return).unwrap(),
+                );
+                state
+                    .hotkeys
+                    .insert(tab, Hotkey::new(Modifiers::empty(), Key::Tab).unwrap());
+                let mut mods = Modifiers::CTRL_LEFT;
+                state.process_event(&make_modifier_event(mods, true, Modifiers::CTRL_LEFT));
+                state.process_event(&make_key_event(mods, Some(Key::Return), true));
+                // Tab after Ctrl went up once, so Tab alone matches.
+                state.process_event(&make_modifier_event(
+                    Modifiers::empty(),
+                    false,
+                    Modifiers::CTRL_LEFT,
+                ));
+                state.process_event(&make_key_event(Modifiers::empty(), Some(Key::Tab), true));
+                state.process_event(&make_modifier_event(mods, true, Modifiers::CTRL_LEFT));
+                assert_eq!(state.pressed_hotkeys.len(), 2, "{order:?}");
+                let mut released = Vec::new();
+                for up in order {
+                    let event = match up {
+                        Up::Ctrl => {
+                            mods = Modifiers::empty();
+                            make_modifier_event(mods, false, Modifiers::CTRL_LEFT)
+                        }
+                        Up::Enter => make_key_event(mods, Some(Key::Return), false),
+                        Up::Tab => make_key_event(mods, Some(Key::Tab), false),
+                    };
+                    for e in state.process_event(&event) {
+                        assert_eq!(e.state, HotkeyState::Released);
+                        released.push((e.id, format!("{up:?}")));
+                    }
+                }
+                released.sort_by_key(|(id, _)| id.0);
+                assert_eq!(
+                    released,
+                    vec![(ctrl_enter, "Enter".to_string()), (tab, "Tab".to_string())],
+                    "{order:?}"
+                );
+            }
         }
 
         #[test]

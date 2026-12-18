@@ -1,7 +1,7 @@
 //! macOS keyboard listener using CGEventTap
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::AtomicBool;
@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource};
+use objc2_core_foundation::{
+    CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopTimer, CFRunLoopTimerContext,
+};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventSource, CGEventSourceStateID,
     CGEventTapCallBack, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
@@ -19,7 +21,10 @@ use objc2_core_graphics::{
 };
 
 use crate::error::{Error, Result};
-use crate::platform::state::{BlockingHotkeys, ListenerState};
+use crate::platform::state::{
+    reports_click, BlockingHotkeys, ListenerState, PressBlocking, PressPhase, ReportedDown,
+    MOUSE_BUTTON_CODES,
+};
 use crate::sluice::{
     KeyKind, Numbered, Release, Replay, SluiceConfig, SluiceControl, SluiceShared, SluiceState,
     Verdict,
@@ -192,66 +197,216 @@ fn reconcile_modifiers(current: &mut Modifiers, flags: CGEventFlags) {
     }
 }
 
-/// Which part of a key press a KeyDown/KeyUp event is.
+/// Whether the key of `code` is up now, as the HID system reads it: below
+/// every event tap, so a key let go of while the tap heard nothing (a locked
+/// screen, Secure Input, a keyboard unplugged) reads as up. Whether it reads
+/// a press this way is judged per press, at the press ([`Trust`]); whether it
+/// reads a press the tap swallows as down hasn't been measured.
+fn hid_key_is_up(code: u16) -> bool {
+    !CGEventSource::key_state(CGEventSourceStateID::HIDSystemState, code)
+}
+
+/// How often, in seconds, a main key reported down is read while it is
+/// ([`Watch`]).
+const WATCH_EVERY: f64 = 0.5;
+
+/// A fire date the timer never reaches.
+const FAR_OFF: f64 = 1.0e12;
+
+/// The shortest silence after which a key that repeated up to a modifier's
+/// release counts as let go of, where readings say nothing of its press
+/// ([`Watch`]). A slower repeat waits twice its gap.
+const SILENT_AT_LEAST: Duration = Duration::from_secs(1);
+
+/// Whether what the HID system reads of a press can be believed: as its
+/// reading at the press found it, until a later reading finds the key down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PressPhase {
-    /// The initial key-down.
+enum Trust {
+    /// It read the key down: its reading the key up is the key-up.
     Down,
-    /// An autorepeat key-down.
-    Repeat,
-    /// The key-up.
-    Up,
+    /// It read the key up although the press came this moment (a key a
+    /// program pressed, a code past its table, a press the tap swallowed if
+    /// it reads those so, or a press macOS hadn't taken in yet while the tap
+    /// heard it): it says nothing about this press, until a later reading
+    /// finds the key down, which makes it [`Trust::Down`].
+    Worthless,
 }
 
-/// Blocking decisions per key press. A key-down blocked as a hotkey keeps its
-/// autorepeats and key-up blocked, whatever the modifiers are by then. A
-/// key-up always follows its key-down's decision.
+/// A hotkey's main key reported down, read while it is so that a key-up the
+/// tap never hears (a locked screen, sleep, Secure Input, a keyboard
+/// unplugged, a disabled tap) still ends its hotkey.
 ///
-/// The repeats of a press whose key-down passed are still judged on their own
-/// modifiers: pressing Space just before Opt and holding fires Opt+Space from
-/// the repeats, and those repeats must not also type into the app.
-///
-/// Judging every event on its own modifiers splits a press between us and the
-/// focused app as soon as the modifiers change mid-press: releasing Cmd before
-/// Space leaked an orphan Space key-up, and a modifier dropped while the key
-/// was held let its autorepeats through, typing spaces while the hotkey was
-/// still pressed (cjpais/Handy#2228). The reverse also happened: a press that
-/// passed could have its key-up blocked, leaving the key stuck down in the app.
-///
-/// A press whose key-down we never saw (the listener started mid-press, or the
-/// tap was disabled) has no decision; its events are judged on their own
-/// modifiers, exactly as before.
-#[derive(Debug, Default)]
-struct PressBlocking {
-    /// Keycode of each press in progress -> whether it is blocked.
-    decided: HashMap<u16, bool>,
+/// It is read when it fires its hotkey, and that reading decides whether
+/// readings count ([`Trust`]); a later reading that finds it down makes
+/// them count from then on. Where they don't, the hotkey ends
+/// only where the key was repeating right up to the release of a modifier
+/// it fired with, and then stays silent for a second, or twice the gap
+/// between its last two events if that is longer: the repeats a held key
+/// makes stopped. A key that didn't repeat (the repeat is off, its delay
+/// longer than the hold so far) or whose repeats another key's press
+/// stopped (Tab typed meanwhile) can't tell its silence from its release:
+/// its hotkey lasts until the key's next event, its key-up or a fresh
+/// press.
+#[derive(Clone, Copy, Debug)]
+struct Watch {
+    trust: Trust,
+    /// The modifiers held when it fired its hotkey.
+    modifiers: Modifiers,
+    /// When the key was last heard, its press or a repeat, on the events'
+    /// clock.
+    heard_at: Duration,
+    /// The gap between its last two events heard; zero before a repeat.
+    gap: Duration,
+    /// It repeated, and no other key was pressed since.
+    repeating: bool,
+    /// A modifier it fired with went up while it was repeating, readings
+    /// not counting: its silence ends it.
+    lifted: bool,
 }
 
-impl PressBlocking {
-    /// Whether to block this event. `matches_hotkey`: whether the event, judged
-    /// on its own modifiers, matches a blocking hotkey.
-    fn decide(&mut self, keycode: u16, phase: PressPhase, matches_hotkey: bool) -> bool {
-        match phase {
-            PressPhase::Down => {
-                // A fresh press always decides anew, which also replaces a
-                // stale decision left by a key-up we missed.
-                self.decided.insert(keycode, matches_hotkey);
-                matches_hotkey
-            }
-            // A blocked press stays blocked. The repeats of a press that
-            // passed (or that we never saw) are judged on their own, as
-            // before: the manager fires the hotkey on a matching repeat, so
-            // letting it through would reach the app as well.
-            PressPhase::Repeat => self.decided.get(&keycode) == Some(&true) || matches_hotkey,
-            PressPhase::Up => self.decided.remove(&keycode).unwrap_or(matches_hotkey),
+impl Watch {
+    /// Whether the key, silent since it was last heard, counts as let go of
+    /// `now`.
+    fn silent_too_long(&self, now: Duration) -> bool {
+        self.lifted
+            && now.saturating_sub(self.heard_at) >= SILENT_AT_LEAST.max(self.gap.saturating_mul(2))
+    }
+}
+
+/// A reading of the keys watched at `now`: the codes whose key-up was lost,
+/// which are no longer watched. A key whose tap-through press is still held
+/// back (`held_back`) stays watched: its hold time makes it a hold, which
+/// a later look ends.
+fn look_at_watched(
+    watched: &mut HashMap<u16, Watch>,
+    mut is_up: impl FnMut(u16) -> bool,
+    held_back: impl Fn(u16) -> bool,
+    now: Duration,
+) -> Vec<u16> {
+    let mut lost: Vec<u16> = watched
+        .iter_mut()
+        .filter(|(&code, _)| !held_back(code))
+        .filter_map(|(&code, watch)| {
+            let gone = match watch.trust {
+                Trust::Down => is_up(code),
+                Trust::Worthless if !is_up(code) => {
+                    watch.trust = Trust::Down;
+                    log::debug!(
+                        "handy-keys: {:?} reads down at a later look: its reading up will be its key-up",
+                        keycode_to_key(code)
+                    );
+                    false
+                }
+                Trust::Worthless => watch.silent_too_long(now),
+            };
+            gone.then_some(code)
+        })
+        .collect();
+    lost.sort_unstable();
+    for code in &lost {
+        watched.remove(code);
+    }
+    lost
+}
+
+/// A modifier of `changed` went up: a key that fired its hotkey with it and
+/// is repeating, where readings don't count, may have been let go of
+/// meanwhile ([`Watch`]).
+fn modifier_lifted(watched: &mut HashMap<u16, Watch>, changed: Modifiers) {
+    for watch in watched.values_mut() {
+        if watch.trust == Trust::Worthless && watch.repeating && watch.modifiers.intersects(changed)
+        {
+            watch.lifted = true;
         }
     }
+}
 
-    /// Forget every press in progress. Used when the tap was disabled: key
-    /// events may have been missed, so recorded decisions can be stale.
-    fn forget_all(&mut self) {
-        self.decided.clear();
+/// A key or button event about to be reported: noted as reported down or
+/// up. A fresh press of a key still reported down reports the key-up the
+/// tap missed first, where both presses came from the hardware. A key that
+/// fires a hotkey (`fires`) is read and watched ([`Watch`]); a key pressed on
+/// the hardware stops the repeats of every other key held.
+#[allow(clippy::too_many_arguments)]
+fn note_reported(
+    ctx: &CallbackCtx,
+    state: &ListenerState,
+    event: &CGEvent,
+    modifiers: Modifiers,
+    code: u16,
+    key: Key,
+    is_key_down: bool,
+    fresh_press: bool,
+    fires: bool,
+) {
+    let by_hardware = from_hardware(event);
+    if fresh_press && by_hardware && ctx.hardware_down.borrow().contains(&code) {
+        // The tap-through state ended its own hold of the key at this
+        // press already, and holds the new press now.
+        if let Some(lost) = ctx.reported.borrow_mut().release(code, modifiers) {
+            let _ = state.event_sender.send(lost);
+        }
+        ctx.watched.borrow_mut().remove(&code);
     }
+    ctx.reported.borrow_mut().note(code, key, is_key_down);
+    if !is_key_down {
+        ctx.hardware_down.borrow_mut().remove(&code);
+        ctx.watched.borrow_mut().remove(&code);
+        return;
+    }
+    let at = (ctx.clock)(event);
+    if fresh_press {
+        if by_hardware && code < MOUSE_BUTTON_CODES {
+            for (other, watch) in ctx.watched.borrow_mut().iter_mut() {
+                if *other != code {
+                    watch.repeating = false;
+                    watch.lifted = false;
+                }
+            }
+        }
+        if by_hardware {
+            ctx.hardware_down.borrow_mut().insert(code);
+        }
+    } else if let Some(watch) = ctx.watched.borrow_mut().get_mut(&code) {
+        watch.gap = at.saturating_sub(watch.heard_at);
+        watch.heard_at = at;
+        watch.repeating = true;
+        return;
+    }
+    if fires && code < MOUSE_BUTTON_CODES {
+        let up = (ctx.key_is_up)(code);
+        log::debug!(
+            "handy-keys: {key:?} fired a hotkey and reads {}",
+            if up {
+                "up: its readings say nothing of this press"
+            } else {
+                "down: its reading up will be its key-up"
+            }
+        );
+        ctx.watched.borrow_mut().insert(
+            code,
+            Watch {
+                trust: if up { Trust::Worthless } else { Trust::Down },
+                modifiers,
+                heard_at: at,
+                gap: Duration::ZERO,
+                repeating: !fresh_press,
+                lifted: false,
+            },
+        );
+        ctx.arm_timer();
+    }
+}
+
+/// Whether an event came from the hardware, not from a program (a remote
+/// screen, a Stream Deck, a key a program posts): the HID system's state
+/// knows only the hardware's keys.
+fn from_hardware(event: &CGEvent) -> bool {
+    CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUnixProcessID) == 0
+}
+
+/// The code a mouse button is kept by in [`ReportedDown`].
+fn mouse_code(button: i64) -> u16 {
+    MOUSE_BUTTON_CODES + u16::try_from(button).unwrap_or(0xFF).min(0xFF)
 }
 
 /// Whether an event was posted by this process (e.g. text typed or pasted
@@ -270,6 +425,24 @@ struct CallbackCtx {
     state: Arc<Mutex<ListenerState>>,
     tap: Cell<Option<NonNull<CFMachPort>>>,
     presses: RefCell<PressBlocking>,
+    /// Keys and mouse buttons reported down to the manager, so that a fresh
+    /// press reports the key-up the tap missed first, and a button's
+    /// release is reported whenever its press was.
+    reported: RefCell<ReportedDown<u16>>,
+    /// The hotkeys' main keys reported down, read every [`WATCH_EVERY`]
+    /// while there are any ([`Watch`]).
+    watched: RefCell<HashMap<u16, Watch>>,
+    /// The keys and buttons reported down whose press came from the
+    /// hardware.
+    hardware_down: RefCell<HashSet<u16>>,
+    /// The timer that reads [`CallbackCtx::watched`]: in the run loop and
+    /// armed while a key is watched, out of it otherwise. `None` in most
+    /// tests, which look themselves. Without it a lost key-up counts at the
+    /// key's next press.
+    timer: Cell<Option<NonNull<CFRunLoopTimer>>>,
+    /// Whether a key is up now, by its code: the HID system's state
+    /// ([`hid_key_is_up`]), or a test's.
+    key_is_up: fn(u16) -> bool,
     /// Tap-through hotkeys, when the listener applies them.
     tap_through: Option<MacTap>,
     /// The sluice, when the listener has one.
@@ -280,6 +453,9 @@ struct CallbackCtx {
     /// An event's time on a clock that counts up steadily; [`event_time`],
     /// or the raw timestamp in tests.
     clock: fn(&CGEvent) -> Duration,
+    /// Now, on the clock of [`CallbackCtx::clock`]: [`uptime_now`], or a
+    /// test's.
+    now: fn() -> Duration,
 }
 
 /// Marker in `EventSourceUserData` of the events this listener sends on for
@@ -503,6 +679,11 @@ fn event_time(event: &CGEvent) -> Duration {
     read_event_time(ts, now_ticks, now_ns, &info)
 }
 
+/// Now on the uptime clock, the clock [`event_time`] reads events by.
+fn uptime_now() -> Duration {
+    Duration::from_nanos(unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) })
+}
+
 /// [`event_time`] on given clock readings. Both readings of `ts` are
 /// compared with now in nanoseconds; an unstamped event (0) or one far from
 /// now by either reading counts as now.
@@ -530,6 +711,110 @@ fn read_event_time(ts: u64, now_ticks: u64, now_ns: u64, timebase: &MachTimebase
 }
 
 impl CallbackCtx {
+    /// Whether a key-down of `key` with `modifiers` fires a hotkey this
+    /// listener blocks or holds back.
+    fn fires_hotkey(&self, state: &ListenerState, modifiers: Modifiers, key: Key) -> bool {
+        state.should_block(modifiers, Some(key))
+            || self
+                .tap_through
+                .as_ref()
+                .is_some_and(|tt| tap_through::lookup(&tt.hotkeys, modifiers, Some(key)).is_some())
+    }
+
+    /// Whether `event` of `code` comes from a program while the person
+    /// holds `code` on the hardware as a hotkey's main key.
+    fn programs_event_of_a_held_hotkey(&self, event: &CGEvent, code: u16) -> bool {
+        !from_hardware(event)
+            && self.hardware_down.borrow().contains(&code)
+            && self.watched.borrow().contains_key(&code)
+    }
+
+    /// Whether a press of `code` is held back for a tap-through hotkey.
+    fn held_back(&self, code: u16) -> bool {
+        self.tap_through.as_ref().is_some_and(|tt| {
+            tt.shared
+                .state
+                .lock()
+                .is_ok_and(|state| state.is_pending(u32::from(code)))
+        })
+    }
+
+    /// Have the timer read the keys watched in [`WATCH_EVERY`]: it joins
+    /// the run loop for as long as a key is watched.
+    fn arm_timer(&self) {
+        if let Some(timer) = self.timer.get() {
+            // SAFETY: the timer lives as long as this context.
+            let timer = unsafe { timer.as_ref() };
+            if let Some(run_loop) = CFRunLoop::current() {
+                let modes = unsafe { objc2_core_foundation::kCFRunLoopCommonModes };
+                if !run_loop.contains_timer(Some(timer), modes) {
+                    run_loop.add_timer(Some(timer), modes);
+                }
+            }
+            timer.set_next_fire_date(
+                objc2_core_foundation::CFAbsoluteTimeGetCurrent() + WATCH_EVERY,
+            );
+        }
+    }
+
+    /// Nothing is watched: the timer leaves the run loop, so an idle tap
+    /// thread never wakes, and a run loop whose tap died has nothing left
+    /// to run.
+    fn rest_timer(&self) {
+        if let Some(timer) = self.timer.get() {
+            // SAFETY: the timer lives as long as this context.
+            let timer = unsafe { timer.as_ref() };
+            timer.set_next_fire_date(FAR_OFF);
+            if let Some(run_loop) = CFRunLoop::current() {
+                run_loop.remove_timer(Some(timer), unsafe {
+                    objc2_core_foundation::kCFRunLoopCommonModes
+                });
+            }
+        }
+    }
+
+    /// The timer's reading: each key watched that is found up, or whose
+    /// silence ends it where readings don't count, is reported up; the
+    /// timer is armed again while a key is watched.
+    fn look_at_watched(&self) {
+        let Ok(state) = self.state.lock() else {
+            return;
+        };
+        let lost = look_at_watched(
+            &mut self.watched.borrow_mut(),
+            self.key_is_up,
+            |code| self.held_back(code),
+            (self.now)(),
+        );
+        let modifiers = state.current_modifiers;
+        for code in lost {
+            if let Some(event) = self.reported.borrow_mut().release(code, modifiers) {
+                let _ = state.event_sender.send(event);
+            }
+            self.hardware_down.borrow_mut().remove(&code);
+            self.lost_tap_through_key_up(code);
+        }
+        let watching = !self.watched.borrow().is_empty();
+        drop(state);
+        if watching {
+            self.arm_timer();
+        } else {
+            self.rest_timer();
+        }
+    }
+
+    /// The key-up of `code` was lost: a tap-through hold on it ends.
+    fn lost_tap_through_key_up(&self, code: u16) {
+        let Some(tt) = &self.tap_through else {
+            return;
+        };
+        if let Ok(mut state) = tt.shared.state.lock() {
+            for e in state.lost_key_up(u32::from(code)) {
+                (tt.report)(e);
+            }
+        }
+    }
+
     /// Judge a key event against the tap-through hotkeys. Returns whether
     /// held-back events were just sent on (then the event at hand must
     /// follow them, not overtake them), and what happens to the event.
@@ -587,6 +872,37 @@ impl CallbackCtx {
             return false;
         };
         let outcome = state.on_other_input((self.clock)(event));
+        for e in &outcome.events {
+            (tt.report)(*e);
+        }
+        drop(state);
+        match outcome.flush {
+            Some(f) => {
+                self.post_flushed(proxy, f);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A modifier key went down or up: a held-back press goes out ahead of
+    /// it where that ends its combination
+    /// ([`tap_through::TapThrough::on_modifier_change`]). Returns whether
+    /// something was sent.
+    fn tap_modifier(
+        &self,
+        proxy: CGEventTapProxy,
+        event: &CGEvent,
+        changed: Modifiers,
+        is_key_down: bool,
+    ) -> bool {
+        let Some(tt) = &self.tap_through else {
+            return false;
+        };
+        let Ok(mut state) = tt.shared.state.lock() else {
+            return false;
+        };
+        let outcome = state.on_modifier_change((self.clock)(event), changed, is_key_down);
         for e in &outcome.events {
             (tt.report)(*e);
         }
@@ -750,9 +1066,11 @@ unsafe extern "C-unwind" fn event_tap_callback(
         if let Some(tap) = ctx.tap.get() {
             CGEvent::tap_enable(tap.as_ref(), true);
         }
-        // Key events may have been missed while disabled; forget per-press
-        // decisions so they cannot apply to a later, unrelated press.
-        ctx.presses.borrow_mut().forget_all();
+        // Key events may have been missed while disabled; forget the
+        // per-press decisions of keys let go of meanwhile, so they cannot
+        // apply to a later, unrelated press. A key still held keeps its
+        // own, so its repeats and key-up don't reach the application.
+        ctx.presses.borrow_mut().forget_where(ctx.key_is_up);
         // A press held back for a tap-through hotkey goes out as a tap
         // rather than being lost.
         if let Some(tt) = &ctx.tap_through {
@@ -773,6 +1091,7 @@ unsafe extern "C-unwind" fn event_tap_callback(
             ctx.post_replays(proxy, out);
         }
         // Reconcile modifiers: we may have missed events while disabled.
+        // (The key-ups of main keys reported down are the timer's.)
         if let Ok(mut state) = ctx.state.lock() {
             reconcile_modifiers(
                 &mut state.current_modifiers,
@@ -879,6 +1198,15 @@ unsafe extern "C-unwind" fn event_tap_callback(
                     return event.as_ptr();
                 }
 
+                // A program's key-down of a hotkey's main key the person
+                // holds on the hardware (the app's own key after a
+                // dictation): it passes, judged by nothing and reported to
+                // nobody, so the person's press keeps its decision and its
+                // hotkey.
+                if ctx.programs_event_of_a_held_hotkey(cg_event, keycode) {
+                    return event.as_ptr();
+                }
+
                 let phase = if CGEvent::integer_value_field(
                     Some(cg_event),
                     CGEventField::KeyboardEventAutorepeat,
@@ -918,6 +1246,20 @@ unsafe extern "C-unwind" fn event_tap_callback(
                     }
                 }
 
+                if let Some(key) = key {
+                    let fires = ctx.fires_hotkey(&state, modifiers, key);
+                    note_reported(
+                        ctx,
+                        &state,
+                        cg_event,
+                        modifiers,
+                        keycode,
+                        key,
+                        true,
+                        phase == PressPhase::Down,
+                        fires,
+                    );
+                }
                 let _ = state.event_sender.send(KeyEvent {
                     modifiers,
                     key,
@@ -935,6 +1277,11 @@ unsafe extern "C-unwind" fn event_tap_callback(
 
                 // Skip unmapped keycodes (same as KeyDown)
                 if key.is_none() {
+                    return event.as_ptr();
+                }
+
+                // A program's key-up of a key the person holds (as above).
+                if ctx.programs_event_of_a_held_hotkey(cg_event, keycode) {
                     return event.as_ptr();
                 }
 
@@ -958,6 +1305,11 @@ unsafe extern "C-unwind" fn event_tap_callback(
                     follows_flush |= after;
                 }
 
+                if let Some(key) = key {
+                    note_reported(
+                        ctx, &state, cg_event, modifiers, keycode, key, false, false, false,
+                    );
+                }
                 let _ = state.event_sender.send(KeyEvent {
                     modifiers,
                     key,
@@ -966,16 +1318,26 @@ unsafe extern "C-unwind" fn event_tap_callback(
                 });
             }
             CGEventType::FlagsChanged => {
-                // A modifier change while a tap-through key is held back:
-                // the key goes out first, as a tap.
-                follows_flush = ctx.tap_other(proxy, cg_event);
-
                 let keycode = CGEvent::integer_value_field(
                     Some(cg_event),
                     CGEventField::KeyboardEventKeycode,
                 ) as u16;
 
                 let changed_modifier = keycode_to_modifier(keycode);
+
+                // A modifier change while a tap-through key is held back:
+                // the key goes out first, as a tap, unless the change can't
+                // end its combination (a modifier lifted, or one of its own
+                // pressed again: it ends when its main key goes up).
+                follows_flush = match changed_modifier {
+                    Some(bit) if keycode_to_key(keycode).is_none() => ctx.tap_modifier(
+                        proxy,
+                        cg_event,
+                        bit,
+                        !state.current_modifiers.contains(bit),
+                    ),
+                    _ => ctx.tap_other(proxy, cg_event),
+                };
 
                 // Check if this is a lock key (e.g., Caps Lock) which comes through
                 // as FlagsChanged but isn't a traditional modifier
@@ -1003,6 +1365,7 @@ unsafe extern "C-unwind" fn event_tap_callback(
                         state.current_modifiers |= modifier_bit;
                     } else {
                         state.current_modifiers &= !modifier_bit;
+                        modifier_lifted(&mut ctx.watched.borrow_mut(), modifier_bit);
                     }
 
                     // Re-derive modifiers after update (include FN from flags)
@@ -1047,81 +1410,50 @@ unsafe extern "C-unwind" fn event_tap_callback(
                     }
                 }
             }
-            // Mouse button events
-            // Only report left/right clicks when modifiers are held (to avoid noise)
-            CGEventType::LeftMouseDown if !modifiers.is_empty() => {
-                let _ = state.event_sender.send(KeyEvent {
-                    modifiers,
-                    key: Some(Key::MouseLeft),
-                    is_key_down: true,
-                    changed_modifier: None,
-                });
-            }
-            CGEventType::LeftMouseUp if !modifiers.is_empty() => {
-                let _ = state.event_sender.send(KeyEvent {
-                    modifiers,
-                    key: Some(Key::MouseLeft),
-                    is_key_down: false,
-                    changed_modifier: None,
-                });
-            }
-            CGEventType::RightMouseDown if !modifiers.is_empty() => {
-                let _ = state.event_sender.send(KeyEvent {
-                    modifiers,
-                    key: Some(Key::MouseRight),
-                    is_key_down: true,
-                    changed_modifier: None,
-                });
-            }
-            CGEventType::RightMouseUp if !modifiers.is_empty() => {
-                let _ = state.event_sender.send(KeyEvent {
-                    modifiers,
-                    key: Some(Key::MouseRight),
-                    is_key_down: false,
-                    changed_modifier: None,
-                });
-            }
-            // Pass through unmodified left/right clicks
+            // Mouse button events: left and right clicks only when
+            // modifiers are held (to avoid noise), and the release of every
+            // click reported; the other buttons always.
             CGEventType::LeftMouseDown
             | CGEventType::LeftMouseUp
             | CGEventType::RightMouseDown
-            | CGEventType::RightMouseUp => {}
-            CGEventType::OtherMouseDown => {
-                let button_number = CGEvent::integer_value_field(
-                    Some(cg_event),
-                    CGEventField::MouseEventButtonNumber,
+            | CGEventType::RightMouseUp
+            | CGEventType::OtherMouseDown
+            | CGEventType::OtherMouseUp => {
+                let is_down = matches!(
+                    event_type,
+                    CGEventType::LeftMouseDown
+                        | CGEventType::RightMouseDown
+                        | CGEventType::OtherMouseDown
                 );
-                let key = match button_number {
+                let button = match event_type {
+                    CGEventType::LeftMouseDown | CGEventType::LeftMouseUp => 0,
+                    CGEventType::RightMouseDown | CGEventType::RightMouseUp => 1,
+                    _ => CGEvent::integer_value_field(
+                        Some(cg_event),
+                        CGEventField::MouseEventButtonNumber,
+                    ),
+                };
+                let key = match button {
+                    0 => Some(Key::MouseLeft),
+                    1 => Some(Key::MouseRight),
                     2 => Some(Key::MouseMiddle),
                     3 => Some(Key::MouseX1),
                     4 => Some(Key::MouseX2),
                     _ => None, // Unknown button
                 };
-                if let Some(key) = key {
+                let code = mouse_code(button);
+                let reported = key.is_some_and(|key| {
+                    !matches!(key, Key::MouseLeft | Key::MouseRight)
+                        || reports_click(&ctx.reported.borrow(), code, is_down, modifiers)
+                });
+                if let (Some(key), true) = (key, reported) {
+                    note_reported(
+                        ctx, &state, cg_event, modifiers, code, key, is_down, is_down, false,
+                    );
                     let _ = state.event_sender.send(KeyEvent {
                         modifiers,
                         key: Some(key),
-                        is_key_down: true,
-                        changed_modifier: None,
-                    });
-                }
-            }
-            CGEventType::OtherMouseUp => {
-                let button_number = CGEvent::integer_value_field(
-                    Some(cg_event),
-                    CGEventField::MouseEventButtonNumber,
-                );
-                let key = match button_number {
-                    2 => Some(Key::MouseMiddle),
-                    3 => Some(Key::MouseX1),
-                    4 => Some(Key::MouseX2),
-                    _ => None,
-                };
-                if let Some(key) = key {
-                    let _ = state.event_sender.send(KeyEvent {
-                        modifiers,
-                        key: Some(key),
-                        is_key_down: false,
+                        is_key_down: is_down,
                         changed_modifier: None,
                     });
                 }
@@ -1145,6 +1477,48 @@ unsafe extern "C-unwind" fn event_tap_callback(
     } else {
         // Pass the event through unchanged
         event.as_ptr()
+    }
+}
+
+/// The timer of [`CallbackCtx::timer`] fired: the keys watched are read.
+unsafe extern "C-unwind" fn watch_timer_fired(_timer: *mut CFRunLoopTimer, info: *mut c_void) {
+    // Safety: info is the CallbackCtx owned by run_event_tap, which
+    // invalidates the timer before freeing it; both run on this thread.
+    let ctx = &*(info as *const CallbackCtx);
+    // The tap's port died (the permission was taken back): the run loop
+    // stops, so the thread ends rather than run on for the timer alone.
+    if ctx.tap.get().is_some_and(|tap| !tap.as_ref().is_valid()) {
+        ctx.rest_timer();
+        if let Some(run_loop) = CFRunLoop::current() {
+            run_loop.stop();
+        }
+        return;
+    }
+    ctx.look_at_watched();
+}
+
+/// The timer of [`CallbackCtx::timer`], resting far off, for the context at
+/// `info`.
+fn new_watch_timer(info: *mut c_void) -> Option<CFRetained<CFRunLoopTimer>> {
+    let mut timer_context = CFRunLoopTimerContext {
+        version: 0,
+        info,
+        retain: None,
+        release: None,
+        copyDescription: None,
+    };
+    // SAFETY: the context is copied by the call; `info` outlives the timer
+    // (the caller invalidates it first).
+    unsafe {
+        CFRunLoopTimer::new(
+            None,
+            FAR_OFF,
+            FAR_OFF,
+            0,
+            0,
+            Some(watch_timer_fired),
+            &mut timer_context,
+        )
     }
 }
 
@@ -1173,10 +1547,16 @@ fn run_event_tap(
         state: Arc::clone(&state),
         tap: Cell::new(None),
         presses: RefCell::new(PressBlocking::default()),
+        reported: RefCell::new(ReportedDown::default()),
+        watched: RefCell::new(HashMap::new()),
+        hardware_down: RefCell::new(HashSet::new()),
+        timer: Cell::new(None),
+        key_is_up: hid_key_is_up,
         tap_through,
         sluice,
         post: post_through_tap,
         clock: event_time,
+        now: uptime_now,
     }));
 
     let callback: CGEventTapCallBack = Some(event_tap_callback);
@@ -1247,6 +1627,15 @@ fn run_event_tap(
     run_loop.add_source(Some(&source), unsafe {
         objc2_core_foundation::kCFRunLoopCommonModes
     });
+
+    // The timer that reads the main keys reported down: out of the run loop
+    // until a key is watched, so an idle tap thread still never wakes.
+    let timer = new_watch_timer(ctx_ptr as *mut c_void);
+    if let Some(timer) = &timer {
+        // It joins the run loop while a key is watched
+        // ([`CallbackCtx::arm_timer`]). No race: the run loop hasn't started.
+        unsafe { (*ctx_ptr).timer.set(Some(NonNull::from(&**timer))) };
+    }
     CGEvent::tap_enable(&tap, true);
 
     // Signal successful initialization, handing back this thread's run loop
@@ -1272,6 +1661,9 @@ fn run_event_tap(
     }
 
     // Cleanup
+    if let Some(timer) = &timer {
+        timer.invalidate();
+    }
     run_loop.remove_source(Some(&source), unsafe {
         objc2_core_foundation::kCFRunLoopCommonModes
     });
@@ -1280,6 +1672,46 @@ fn run_event_tap(
     unsafe {
         drop(Box::from_raw(ctx_ptr));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The keycodes a test's HID system reads as up.
+    static KEYS_UP: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+    /// How often a test read a key.
+    static KEY_READS: Cell<usize> = const { Cell::new(0) };
+    /// A test's now, in milliseconds on the events' clock.
+    static NOW_MS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// [`uptime_now`] in tests: what [`now_is`] set.
+#[cfg(test)]
+fn test_now() -> Duration {
+    Duration::from_millis(NOW_MS.with(Cell::get))
+}
+
+/// Set a test's now to `ms` on the events' clock.
+#[cfg(test)]
+fn now_is(ms: u64) {
+    NOW_MS.with(|now| now.set(ms));
+}
+
+/// [`hid_key_is_up`] in tests: what [`reads_up`] set, nothing by default.
+#[cfg(test)]
+fn test_key_is_up(keycode: u16) -> bool {
+    KEY_READS.with(|reads| reads.set(reads.get() + 1));
+    KEYS_UP.with(|k| k.borrow().contains(&keycode))
+}
+
+/// How often a test read a key.
+#[cfg(test)]
+fn key_reads() -> usize {
+    KEY_READS.with(Cell::get)
+}
+
+#[cfg(test)]
+fn reads_up(keycodes: &[u16]) {
+    KEYS_UP.with(|k| *k.borrow_mut() = keycodes.to_vec());
 }
 
 #[cfg(test)]
@@ -1382,10 +1814,16 @@ mod tests {
             state: Arc::new(Mutex::new(ListenerState::new(tx, None))),
             tap: Cell::new(Some(NonNull::from(&**tap))),
             presses: RefCell::new(PressBlocking::default()),
+            reported: RefCell::new(ReportedDown::default()),
+            watched: RefCell::new(HashMap::new()),
+            hardware_down: RefCell::new(HashSet::new()),
+            timer: Cell::new(None),
+            key_is_up: test_key_is_up,
             tap_through: None,
             sluice: None,
             post: post_through_tap,
             clock: event_time,
+            now: test_now,
         }
     }
 
@@ -1484,6 +1922,7 @@ mod tests {
 
     const VK_SPACE: u16 = 0x31;
     const VK_A: u16 = 0x00;
+    const VK_RETURN: u16 = 0x24;
 
     /// Super-key style modifiers: added to key events' flags, with no
     /// FlagsChanged events (what Vorssaint and similar remappers do).
@@ -1506,10 +1945,16 @@ mod tests {
             state: Arc::new(Mutex::new(ListenerState::new(tx, Some(Arc::clone(&set))))),
             tap: Cell::new(None),
             presses: RefCell::new(PressBlocking::default()),
+            reported: RefCell::new(ReportedDown::default()),
+            watched: RefCell::new(HashMap::new()),
+            hardware_down: RefCell::new(HashSet::new()),
+            timer: Cell::new(None),
+            key_is_up: test_key_is_up,
             tap_through: None,
             sluice: None,
             post: post_through_tap,
             clock: event_time,
+            now: test_now,
         };
         (ctx, rx, set)
     }
@@ -1542,35 +1987,602 @@ mod tests {
 
     use PressPhase::{Down, Repeat, Up};
 
+    fn reported(rx: &Receiver<KeyEvent>) -> Vec<(Option<Key>, bool)> {
+        rx.try_iter().map(|e| (e.key, e.is_key_down)).collect()
+    }
+
+    /// [`blocking_ctx`] on the events' own timestamps (nanoseconds).
+    fn timed_ctx(hotkeys: &[&str]) -> (CallbackCtx, Receiver<KeyEvent>, BlockingHotkeys) {
+        let (mut ctx, rx, set) = blocking_ctx(hotkeys);
+        ctx.clock = |event| Duration::from_nanos(CGEvent::timestamp(Some(event)));
+        (ctx, rx, set)
+    }
+
+    /// Who sent an event: the hardware (pid 0) or a program.
+    const HW: i64 = 0;
+    const PROGRAM: i64 = 4711;
+
+    /// Deliver a keyboard event at `at_ms` from `pid`; whether it was blocked.
+    fn send_key_at(
+        ctx: &CallbackCtx,
+        keycode: u16,
+        phase: PressPhase,
+        flags: CGEventFlags,
+        at_ms: u64,
+        pid: i64,
+    ) -> bool {
+        let event = CGEvent::new_keyboard_event(None, keycode, phase != PressPhase::Up)
+            .expect("failed to create keyboard event");
+        CGEvent::set_flags(Some(&event), flags);
+        CGEvent::set_timestamp(Some(&event), at_ms * 1_000_000);
+        CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUnixProcessID, pid);
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            CGEventField::KeyboardEventAutorepeat,
+            i64::from(phase == PressPhase::Repeat),
+        );
+        let event_type = if phase == PressPhase::Up {
+            CGEventType::KeyUp
+        } else {
+            CGEventType::KeyDown
+        };
+        let returned = unsafe {
+            event_tap_callback(
+                std::ptr::null_mut(),
+                event_type,
+                NonNull::from(&*event),
+                ctx as *const CallbackCtx as *mut c_void,
+            )
+        };
+        returned.is_null()
+    }
+
+    /// Deliver a mouse button event at `at_ms`.
+    fn click_at(ctx: &CallbackCtx, event_type: CGEventType, flags: CGEventFlags, at_ms: u64) {
+        let event = CGEvent::new(None).expect("failed to create CGEvent");
+        CGEvent::set_type(Some(&event), event_type);
+        CGEvent::set_flags(Some(&event), flags);
+        CGEvent::set_timestamp(Some(&event), at_ms * 1_000_000);
+        CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUnixProcessID, HW);
+        unsafe {
+            event_tap_callback(
+                std::ptr::null_mut(),
+                event_type,
+                NonNull::from(&*event),
+                ctx as *const CallbackCtx as *mut c_void,
+            );
+        }
+    }
+
+    const VK_CTRL: u16 = 0x3B;
+
+    /// Deliver Ctrl's FlagsChanged at `at_ms`, down or up.
+    fn ctrl_at(ctx: &CallbackCtx, down: bool, at_ms: u64) {
+        let event = CGEvent::new_keyboard_event(None, VK_CTRL, down).expect("keyboard event");
+        CGEvent::set_type(Some(&event), CGEventType::FlagsChanged);
+        let flags = if down {
+            CGEventFlags::MaskControl
+        } else {
+            CGEventFlags::empty()
+        };
+        CGEvent::set_flags(Some(&event), flags);
+        CGEvent::set_timestamp(Some(&event), at_ms * 1_000_000);
+        CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUnixProcessID, HW);
+        unsafe {
+            event_tap_callback(
+                std::ptr::null_mut(),
+                CGEventType::FlagsChanged,
+                NonNull::from(&*event),
+                ctx as *const CallbackCtx as *mut c_void,
+            );
+        }
+    }
+
+    fn keys_reported(rx: &Receiver<KeyEvent>) -> Vec<(Option<Key>, bool)> {
+        reported(rx)
+            .into_iter()
+            .filter(|(key, _)| key.is_some())
+            .collect()
+    }
+
+    /// The key-up of Return went missing (a locked screen, sleep): the
+    /// timer's reading finds it up and reports it, once. Its first reading
+    /// found Return down, so readings count for this press.
     #[test]
-    fn press_blocking_decision_table() {
-        let mut p = PressBlocking::default();
-        // Blocked press: repeats and key-up follow it.
-        assert!(p.decide(1, Down, true));
-        assert!(p.decide(1, Repeat, false));
-        assert!(p.decide(1, Up, false));
-        // Passed press: repeats are judged on their own; key-up follows it.
-        assert!(!p.decide(1, Down, false));
-        assert!(!p.decide(1, Repeat, false));
-        assert!(p.decide(1, Repeat, true));
-        assert!(!p.decide(1, Up, true));
-        // No recorded press: judged on its own, as before.
-        assert!(p.decide(2, Repeat, true));
-        assert!(!p.decide(2, Repeat, false));
-        assert!(p.decide(2, Up, true));
-        assert!(!p.decide(2, Up, false));
-        // Key-up consumes the decision.
-        assert!(p.decide(3, Down, true));
-        assert!(p.decide(3, Up, false));
-        assert!(!p.decide(3, Up, false));
-        // Keys are independent.
-        assert!(p.decide(4, Down, true));
-        assert!(!p.decide(5, Down, false));
-        assert!(p.decide(4, Repeat, false));
-        assert!(!p.decide(5, Repeat, false));
-        // forget_all drops everything.
-        p.forget_all();
-        assert!(p.decided.is_empty());
+    fn a_main_key_found_up_is_reported_up_once() {
+        let (ctx, rx, _set) = timed_ctx(&["Ctrl+Return"]);
+        reads_up(&[]);
+        send_key_at(&ctx, VK_RETURN, Down, CGEventFlags::MaskControl, 1_000, HW);
+        assert_eq!(reported(&rx), vec![(Some(Key::Return), true)]);
+        ctx.look_at_watched();
+        assert!(reported(&rx).is_empty(), "Return is down");
+        reads_up(&[VK_RETURN]);
+        ctx.look_at_watched();
+        assert_eq!(reported(&rx), vec![(Some(Key::Return), false)]);
+        ctx.look_at_watched();
+        assert!(reported(&rx).is_empty());
+        assert!(ctx.watched.borrow().is_empty(), "nothing left to read");
+        reads_up(&[]);
+    }
+
+    /// Only a hotkey's main key is watched, and only while it is reported
+    /// down: typing reads nothing.
+    #[test]
+    fn only_a_hotkeys_main_key_held_is_read() {
+        let (ctx, rx, _set) = timed_ctx(&["Ctrl+Return"]);
+        reads_up(&[VK_A, VK_SPACE]);
+        send_key_at(&ctx, VK_A, Down, CGEventFlags::empty(), 1_000, HW);
+        send_key_at(&ctx, VK_SPACE, Down, CGEventFlags::empty(), 1_010, HW);
+        assert!(ctx.watched.borrow().is_empty());
+        let reads = key_reads();
+        ctx.look_at_watched();
+        assert_eq!(key_reads(), reads, "no key read");
+        let _ = reported(&rx);
+        send_key_at(&ctx, VK_RETURN, Down, CGEventFlags::MaskControl, 1_100, HW);
+        send_key_at(&ctx, VK_RETURN, Up, CGEventFlags::MaskControl, 1_200, HW);
+        assert!(ctx.watched.borrow().is_empty(), "its key-up came");
+        reads_up(&[]);
+    }
+
+    /// A reading at the press that finds the key up, though no key-up came
+    /// (a key a program pressed, a key past the HID table, a swallowed press
+    /// if the HID system reads those so), counts for nothing: later
+    /// readings end nothing, and the key's own key-up ends the hotkey.
+    #[test]
+    fn a_reading_that_finds_the_press_up_counts_for_nothing() {
+        for pid in [HW, PROGRAM] {
+            let (ctx, rx, _set) = timed_ctx(&["Ctrl+Return"]);
+            reads_up(&[VK_RETURN]);
+            ctrl_at(&ctx, true, 900);
+            send_key_at(&ctx, VK_RETURN, Down, CGEventFlags::MaskControl, 1_000, pid);
+            look_at(&ctx, 1_500);
+            look_at(&ctx, 60_000);
+            assert_eq!(keys_reported(&rx), vec![(Some(Key::Return), true)], "{pid}");
+            send_key_at(&ctx, VK_RETURN, Up, CGEventFlags::MaskControl, 60_100, pid);
+            assert_eq!(
+                keys_reported(&rx),
+                vec![(Some(Key::Return), false)],
+                "{pid}"
+            );
+            reads_up(&[]);
+        }
+    }
+
+    /// The reading at the press found the key up, maybe because macOS
+    /// hadn't taken the press in yet; a later look that reads it down makes
+    /// readings count from then on, and its reading up is the key-up.
+    #[test]
+    fn a_later_reading_down_makes_readings_count() {
+        let (ctx, rx, _set) = ctrl_return_read_up(1_000);
+        look_at(&ctx, 1_500);
+        assert!(!return_released(&rx), "still read up: says nothing");
+        reads_up(&[]);
+        look_at(&ctx, 2_000);
+        assert!(!return_released(&rx), "read down now");
+        reads_up(&[VK_RETURN]);
+        look_at(&ctx, 2_500);
+        assert!(return_released(&rx), "read up after down: its key-up");
+        assert!(ctx.watched.borrow().is_empty());
+        reads_up(&[]);
+    }
+
+    /// A fresh press (no autorepeat) of a key still reported down: its
+    /// key-up went missing, and is reported ahead of the press, where both
+    /// presses came from the hardware. A program typing the same key while
+    /// the person holds it ends nothing.
+    #[test]
+    fn a_fresh_press_reports_its_lost_key_up_only_where_both_came_from_the_hardware() {
+        let (ctx, rx, _set) = timed_ctx(&["Opt+A"]);
+        reads_up(&[]);
+        send_key_at(&ctx, VK_A, Down, CGEventFlags::MaskAlternate, 1_000, HW);
+        send_key_at(&ctx, VK_A, Repeat, CGEventFlags::MaskAlternate, 1_500, HW);
+        assert_eq!(
+            reported(&rx),
+            vec![(Some(Key::A), true), (Some(Key::A), true)]
+        );
+        // The app types "a" while Opt+A is held: it passes, unreported.
+        assert!(!send_key_at(
+            &ctx,
+            VK_A,
+            Down,
+            CGEventFlags::empty(),
+            1_550,
+            PROGRAM
+        ));
+        assert!(!send_key_at(
+            &ctx,
+            VK_A,
+            Up,
+            CGEventFlags::empty(),
+            1_560,
+            PROGRAM
+        ));
+        assert!(reported(&rx).is_empty());
+        // The person's key-up was lost, then a fresh press.
+        send_key_at(&ctx, VK_A, Down, CGEventFlags::MaskAlternate, 1_600, HW);
+        assert_eq!(
+            reported(&rx),
+            vec![(Some(Key::A), false), (Some(Key::A), true)]
+        );
+    }
+
+    const VK_TAB: u16 = 0x30;
+
+    /// Ctrl+Return pressed at `at` with Ctrl, its reading at the press
+    /// finding Return up although it is held: readings say nothing of it.
+    fn ctrl_return_read_up(at: u64) -> (CallbackCtx, Receiver<KeyEvent>, BlockingHotkeys) {
+        let (ctx, rx, set) = timed_ctx(&["Ctrl+Return"]);
+        reads_up(&[VK_RETURN]);
+        now_is(at - 100);
+        ctrl_at(&ctx, true, at - 100);
+        send_key_at(&ctx, VK_RETURN, Down, CGEventFlags::MaskControl, at, HW);
+        (ctx, rx, set)
+    }
+
+    fn look_at(ctx: &CallbackCtx, ms: u64) {
+        now_is(ms);
+        ctx.look_at_watched();
+    }
+
+    fn return_released(rx: &Receiver<KeyEvent>) -> bool {
+        keys_reported(rx).contains(&(Some(Key::Return), false))
+    }
+
+    /// Without a reading worth anything, Ctrl lifted before Return
+    /// repeated ends nothing (the repeat may be off, or its delay longer):
+    /// the hold lasts until Return's own key-up.
+    #[test]
+    fn a_modifier_lifted_before_the_key_repeated_ends_nothing() {
+        let (ctx, rx, _set) = ctrl_return_read_up(1_000);
+        ctrl_at(&ctx, false, 1_100);
+        look_at(&ctx, 1_200);
+        look_at(&ctx, 60_000);
+        assert_eq!(keys_reported(&rx), vec![(Some(Key::Return), true)]);
+        send_key_at(&ctx, VK_RETURN, Up, CGEventFlags::empty(), 60_100, HW);
+        assert_eq!(keys_reported(&rx), vec![(Some(Key::Return), false)]);
+        reads_up(&[]);
+    }
+
+    /// Tab typed while Return is held stops Return's repeats: Ctrl lifted
+    /// after it ends nothing, however long Return stays silent.
+    #[test]
+    fn a_modifier_lifted_after_another_key_stopped_the_repeats_ends_nothing() {
+        let (ctx, rx, _set) = ctrl_return_read_up(1_000);
+        for at in [1_500, 1_550, 1_600] {
+            send_key_at(&ctx, VK_RETURN, Repeat, CGEventFlags::MaskControl, at, HW);
+        }
+        send_key_at(&ctx, VK_TAB, Down, CGEventFlags::MaskControl, 1_620, HW);
+        send_key_at(&ctx, VK_TAB, Up, CGEventFlags::MaskControl, 1_650, HW);
+        ctrl_at(&ctx, false, 1_700);
+        look_at(&ctx, 1_710);
+        look_at(&ctx, 60_000);
+        assert!(!return_released(&rx));
+        reads_up(&[]);
+    }
+
+    /// Return repeating right up to Ctrl's lift, then silent: the hold ends
+    /// once Return was silent for a second, not in a gap between repeats.
+    #[test]
+    fn a_key_repeating_up_to_the_lift_ends_after_a_second_of_silence() {
+        let (ctx, rx, _set) = ctrl_return_read_up(1_000);
+        for at in (1_500..=1_700).step_by(50) {
+            send_key_at(&ctx, VK_RETURN, Repeat, CGEventFlags::MaskControl, at, HW);
+        }
+        ctrl_at(&ctx, false, 1_720);
+        look_at(&ctx, 1_730);
+        assert!(!return_released(&rx), "a gap between two repeats");
+        send_key_at(&ctx, VK_RETURN, Repeat, CGEventFlags::empty(), 1_750, HW);
+        look_at(&ctx, 2_700);
+        assert!(!return_released(&rx), "silent for 950 ms");
+        look_at(&ctx, 2_760);
+        assert!(return_released(&rx), "silent for over a second");
+        reads_up(&[]);
+    }
+
+    /// A slow repeat (1.8 s apart): silence counts against twice its gap.
+    #[test]
+    fn a_slow_repeat_waits_twice_its_gap() {
+        let (ctx, rx, _set) = ctrl_return_read_up(1_000);
+        send_key_at(
+            &ctx,
+            VK_RETURN,
+            Repeat,
+            CGEventFlags::MaskControl,
+            2_800,
+            HW,
+        );
+        send_key_at(
+            &ctx,
+            VK_RETURN,
+            Repeat,
+            CGEventFlags::MaskControl,
+            4_600,
+            HW,
+        );
+        ctrl_at(&ctx, false, 4_700);
+        look_at(&ctx, 6_000);
+        send_key_at(&ctx, VK_RETURN, Repeat, CGEventFlags::empty(), 6_400, HW);
+        look_at(&ctx, 8_000);
+        look_at(&ctx, 9_900);
+        assert!(!return_released(&rx));
+        look_at(&ctx, 10_100);
+        assert!(return_released(&rx));
+        reads_up(&[]);
+    }
+
+    /// A press that fires a hotkey reads its key at once, so a key-up lost
+    /// within the first moments is found by the next look.
+    #[test]
+    fn a_press_that_fires_a_hotkey_is_read_at_once() {
+        let (ctx, rx, _set) = timed_ctx(&["Ctrl+Return"]);
+        reads_up(&[]);
+        ctrl_at(&ctx, true, 900);
+        let reads = key_reads();
+        send_key_at(&ctx, VK_RETURN, Down, CGEventFlags::MaskControl, 1_000, HW);
+        assert_eq!(key_reads(), reads + 1, "read at the press");
+        reads_up(&[VK_RETURN]);
+        look_at(&ctx, 1_100);
+        assert!(return_released(&rx));
+        reads_up(&[]);
+    }
+
+    /// A main key pressed without its combination is neither read nor
+    /// watched; once a repeat fires the combination, it is read then.
+    #[test]
+    fn a_main_key_is_read_only_once_it_fires_its_hotkey() {
+        let (ctx, _rx, _set) = timed_ctx(&["Ctrl+Return"]);
+        reads_up(&[]);
+        let reads = key_reads();
+        send_key_at(&ctx, VK_RETURN, Down, CGEventFlags::empty(), 1_000, HW);
+        assert!(ctx.watched.borrow().is_empty());
+        assert_eq!(key_reads(), reads);
+        ctrl_at(&ctx, true, 1_100);
+        send_key_at(
+            &ctx,
+            VK_RETURN,
+            Repeat,
+            CGEventFlags::MaskControl,
+            1_500,
+            HW,
+        );
+        assert!(ctx.watched.borrow().contains_key(&VK_RETURN));
+        assert_eq!(key_reads(), reads + 1);
+    }
+
+    /// Ctrl+Return held on the hardware, Ctrl lifted, the app sends Return
+    /// (the previous dictation's key): its key-down and key-up pass
+    /// unreported and decide nothing, and the person's repeats stay blocked.
+    #[test]
+    fn a_programs_events_of_a_key_held_on_the_hardware_pass_untouched() {
+        let (ctx, rx, _set) = timed_ctx(&["Ctrl+Return"]);
+        reads_up(&[]);
+        ctrl_at(&ctx, true, 900);
+        assert!(send_key_at(
+            &ctx,
+            VK_RETURN,
+            Down,
+            CGEventFlags::MaskControl,
+            1_000,
+            HW
+        ));
+        ctrl_at(&ctx, false, 1_100);
+        assert!(send_key_at(
+            &ctx,
+            VK_RETURN,
+            Repeat,
+            CGEventFlags::empty(),
+            1_500,
+            HW
+        ));
+        let _ = keys_reported(&rx);
+        assert!(!send_key_at(
+            &ctx,
+            VK_RETURN,
+            Down,
+            CGEventFlags::empty(),
+            1_550,
+            PROGRAM
+        ));
+        assert!(!send_key_at(
+            &ctx,
+            VK_RETURN,
+            Up,
+            CGEventFlags::empty(),
+            1_560,
+            PROGRAM
+        ));
+        assert!(keys_reported(&rx).is_empty(), "nothing reported");
+        assert!(
+            send_key_at(&ctx, VK_RETURN, Repeat, CGEventFlags::empty(), 1_600, HW),
+            "the person's repeat stays blocked"
+        );
+        assert!(send_key_at(
+            &ctx,
+            VK_RETURN,
+            Up,
+            CGEventFlags::empty(),
+            1_700,
+            HW
+        ));
+        assert_eq!(
+            keys_reported(&rx),
+            vec![(Some(Key::Return), true), (Some(Key::Return), false)]
+        );
+    }
+
+    /// The timer rests outside the run loop while nothing is watched, so a
+    /// dead tap's run loop has nothing left to run.
+    #[test]
+    fn the_watch_timer_is_in_the_run_loop_only_while_a_key_is_watched() {
+        thread::spawn(|| {
+            let (ctx, _rx, _set) = timed_ctx(&["Ctrl+Return"]);
+            reads_up(&[]);
+            let timer = new_watch_timer(&ctx as *const CallbackCtx as *mut c_void).expect("timer");
+            ctx.timer.set(Some(NonNull::from(&*timer)));
+            let rl = CFRunLoop::current().expect("run loop");
+            let mode = unsafe { objc2_core_foundation::kCFRunLoopDefaultMode };
+            assert!(!rl.contains_timer(Some(&timer), mode));
+            ctrl_at(&ctx, true, 900);
+            send_key_at(&ctx, VK_RETURN, Down, CGEventFlags::MaskControl, 1_000, HW);
+            assert!(rl.contains_timer(Some(&timer), mode), "watching");
+            send_key_at(&ctx, VK_RETURN, Up, CGEventFlags::MaskControl, 1_100, HW);
+            look_at(&ctx, 1_200);
+            assert!(!rl.contains_timer(Some(&timer), mode), "resting");
+            timer.invalidate();
+        })
+        .join()
+        .expect("test thread");
+    }
+
+    unsafe extern "C-unwind" fn noop_port(
+        _port: *mut CFMachPort,
+        _msg: *mut c_void,
+        _size: objc2_core_foundation::CFIndex,
+        _info: *mut c_void,
+    ) {
+    }
+
+    /// The tap's port died while a key is watched: the timer stops the run
+    /// loop, so the listener's thread ends instead of waiting on a timer.
+    #[test]
+    fn a_dead_tap_stops_the_run_loop_at_the_timer() {
+        let result = thread::spawn(|| {
+            let (ctx, _rx, _set) = timed_ctx(&["Ctrl+Return"]);
+            reads_up(&[]);
+            let mut port_context = objc2_core_foundation::CFMachPortContext {
+                version: 0,
+                info: std::ptr::null_mut(),
+                retain: None,
+                release: None,
+                copyDescription: None,
+            };
+            let port = unsafe {
+                CFMachPort::new(
+                    None,
+                    Some(noop_port),
+                    &mut port_context,
+                    std::ptr::null_mut(),
+                )
+            }
+            .expect("port");
+            ctx.tap.set(Some(NonNull::from(&*port)));
+            let timer = new_watch_timer(&ctx as *const CallbackCtx as *mut c_void).expect("timer");
+            ctx.timer.set(Some(NonNull::from(&*timer)));
+            ctrl_at(&ctx, true, 900);
+            send_key_at(&ctx, VK_RETURN, Down, CGEventFlags::MaskControl, 1_000, HW);
+            port.invalidate();
+            let result = CFRunLoop::run_in_mode(
+                unsafe { objc2_core_foundation::kCFRunLoopDefaultMode },
+                3.0,
+                false,
+            );
+            timer.invalidate();
+            result.0
+        })
+        .join()
+        .expect("test thread");
+        assert_eq!(result, objc2_core_foundation::CFRunLoopRunResult::Stopped.0);
+    }
+
+    /// Space down first (to the app), Ctrl, Space's repeat fires
+    /// Ctrl+Space, Ctrl up: Space's repeats type nothing while the hotkey
+    /// is held, and its key-up passes, as its key-down did.
+    #[test]
+    fn a_press_whose_repeat_fired_a_hotkey_keeps_its_repeats_from_the_app() {
+        let (ctx, _rx, _set) = timed_ctx(&["Ctrl+Space"]);
+        assert!(!send_key_at(
+            &ctx,
+            VK_SPACE,
+            Down,
+            CGEventFlags::empty(),
+            0,
+            HW
+        ));
+        ctrl_at(&ctx, true, 10);
+        assert!(send_key_at(
+            &ctx,
+            VK_SPACE,
+            Repeat,
+            CGEventFlags::MaskControl,
+            500,
+            HW
+        ));
+        ctrl_at(&ctx, false, 520);
+        assert!(
+            send_key_at(&ctx, VK_SPACE, Repeat, CGEventFlags::empty(), 540, HW),
+            "a space typed during the recording"
+        );
+        assert!(!send_key_at(
+            &ctx,
+            VK_SPACE,
+            Up,
+            CGEventFlags::empty(),
+            900,
+            HW
+        ));
+    }
+
+    /// A disabled tap forgets only the decisions of keys let go of: Space,
+    /// blocked as Ctrl+Space and still held, keeps its repeats and key-up
+    /// blocked once Ctrl is gone.
+    #[test]
+    fn a_disabled_tap_keeps_the_decision_of_a_key_still_held() {
+        let (ctx, _rx, _set) = timed_ctx(&["Ctrl+Space"]);
+        reads_up(&[]);
+        ctrl_at(&ctx, true, 0);
+        assert!(send_key_at(
+            &ctx,
+            VK_SPACE,
+            Down,
+            CGEventFlags::MaskControl,
+            10,
+            HW
+        ));
+        ctrl_at(&ctx, false, 100);
+        deliver_tap_disabled(&ctx, CGEventType::TapDisabledByTimeout);
+        assert!(
+            send_key_at(&ctx, VK_SPACE, Repeat, CGEventFlags::empty(), 600, HW),
+            "repeat leaked"
+        );
+        assert!(
+            send_key_at(&ctx, VK_SPACE, Up, CGEventFlags::empty(), 900, HW),
+            "key-up leaked"
+        );
+    }
+
+    /// Ctrl+right click held, Ctrl lifted first: the button's release is
+    /// still reported, so the hotkey on it ends with the button; a click
+    /// alone stays unreported.
+    #[test]
+    fn a_click_whose_modifier_went_up_first_reports_its_release() {
+        let (ctx, rx, _set) = timed_ctx(&["Ctrl+MouseRight"]);
+        click_at(
+            &ctx,
+            CGEventType::RightMouseDown,
+            CGEventFlags::MaskControl,
+            1_000,
+        );
+        assert_eq!(reported(&rx), vec![(Some(Key::MouseRight), true)]);
+        click_at(
+            &ctx,
+            CGEventType::RightMouseUp,
+            CGEventFlags::empty(),
+            1_200,
+        );
+        assert_eq!(reported(&rx), vec![(Some(Key::MouseRight), false)]);
+        click_at(
+            &ctx,
+            CGEventType::RightMouseDown,
+            CGEventFlags::empty(),
+            1_300,
+        );
+        click_at(
+            &ctx,
+            CGEventType::RightMouseUp,
+            CGEventFlags::empty(),
+            1_400,
+        );
+        assert!(reported(&rx).is_empty());
     }
 
     /// cjpais/Handy#2228: the modifiers vanish mid-hold (Vorssaint's watchdog
@@ -1663,12 +2675,13 @@ mod tests {
         assert!(!send_key(&ctx, VK_SPACE, Up, CGEventFlags::empty()));
     }
 
-    /// While the tap was disabled events may have been missed, so decisions
-    /// are forgotten and events fall back to modifier matching.
+    /// A disabled tap may have missed a key-up: the decision of a key
+    /// found up is forgotten, so its next events are judged anew.
     #[test]
-    fn tap_disable_forgets_press_decisions() {
+    fn tap_disable_forgets_the_decisions_of_keys_found_up() {
         let (ctx, _rx, _set) = blocking_ctx(&["Cmd+Space"]);
         assert!(send_key(&ctx, VK_SPACE, Down, CGEventFlags::MaskCommand));
+        reads_up(&[VK_SPACE]);
         deliver_tap_disabled(&ctx, CGEventType::TapDisabledByTimeout);
         assert!(ctx.presses.borrow().decided.is_empty());
         assert!(!send_key(&ctx, VK_SPACE, Up, CGEventFlags::empty()));
@@ -1724,10 +2737,16 @@ mod tests {
             state: Arc::new(Mutex::new(ListenerState::new(tx, None))),
             tap: Cell::new(None),
             presses: RefCell::new(PressBlocking::default()),
+            reported: RefCell::new(ReportedDown::default()),
+            watched: RefCell::new(HashMap::new()),
+            hardware_down: RefCell::new(HashSet::new()),
+            timer: Cell::new(None),
+            key_is_up: test_key_is_up,
             tap_through: None,
             sluice: None,
             post: post_through_tap,
             clock: event_time,
+            now: test_now,
         };
         (ctx, rx)
     }
@@ -1807,6 +2826,7 @@ mod tests {
 
         let plain = deliver(&ctx, &rx, CGEventType::KeyDown, KC_A, 0, own());
         assert_eq!(plain[0].modifiers, Modifiers::empty());
+        deliver(&ctx, &rx, CGEventType::KeyUp, KC_A, 0, own());
 
         let with_cmd = deliver(&ctx, &rx, CGEventType::KeyDown, KC_A, FLAG_COMMAND, own());
         assert_eq!(with_cmd[0].modifiers, Modifiers::CMD_LEFT);
@@ -1873,12 +2893,30 @@ mod tap_through_tests {
 
     impl Rig {
         fn new(tap_through: &str, blocking: &[&str]) -> Self {
+            Self::with(tap_through, blocking, TapShared::default())
+        }
+
+        /// A rig whose tap-through is paused: a press is the hotkey's at
+        /// once.
+        fn paused(tap_through: &str) -> Self {
+            Self::with(
+                tap_through,
+                &[],
+                TapShared::with_pause(Arc::new(AtomicBool::new(true))),
+            )
+        }
+
+        fn with(
+            tap_through: &str,
+            blocking: &[&str],
+            shared: TapShared<Option<HeldEvent>>,
+        ) -> Self {
             posted();
             let (tx, _rx) = mpsc::channel();
             let blocking: BlockingHotkeys = Arc::new(Mutex::new(
                 blocking.iter().map(|h| h.parse().unwrap()).collect(),
             ));
-            let hotkeys: TapThroughHotkeys = Arc::new(Mutex::new(HashMap::new()));
+            let hotkeys: TapThroughHotkeys = Arc::new(Mutex::new(std::collections::HashMap::new()));
             let hotkey: Hotkey = tap_through.parse().unwrap();
             hotkeys.lock().unwrap().insert(hotkey, HOLD);
             let reports = Arc::new(Mutex::new(Vec::new()));
@@ -1890,14 +2928,20 @@ mod tap_through_tests {
                 state: Arc::new(Mutex::new(ListenerState::new(tx, Some(blocking)))),
                 tap: Cell::new(None),
                 presses: RefCell::new(PressBlocking::default()),
+                reported: RefCell::new(ReportedDown::default()),
+                watched: RefCell::new(HashMap::new()),
+                hardware_down: RefCell::new(HashSet::new()),
+                timer: Cell::new(None),
+                key_is_up: test_key_is_up,
                 tap_through: Some(MacTap {
                     hotkeys,
-                    shared: Arc::new(TapShared::default()),
+                    shared: Arc::new(shared),
                     report,
                 }),
                 sluice: None,
                 post: record_post,
                 clock: raw_clock,
+                now: test_now,
             };
             Self { ctx, reports }
         }
@@ -2109,6 +3153,117 @@ mod tap_through_tests {
             vec![(VK_SPACE, true, false, true), (VK_SHIFT, true, false, true)]
         );
         assert_eq!(rig.phases(), vec![TapPhase::Pressed, TapPhase::Tapped]);
+    }
+
+    /// A tap-through hold whose key-up was lost (a locked screen) ends once
+    /// the timer reads its key up.
+    #[test]
+    fn a_tap_through_hold_whose_key_up_was_lost_ends_when_its_key_reads_up() {
+        reads_up(&[]);
+        let rig = Rig::new("Ctrl+Space", &[]);
+        assert!(rig.send(
+            CGEventType::KeyDown,
+            VK_SPACE,
+            false,
+            CGEventFlags::MaskControl,
+            10
+        ));
+        rig.ctx.look_at_watched();
+        rig.hold_time_passes();
+        assert_eq!(rig.phases(), vec![TapPhase::Pressed, TapPhase::Held]);
+        reads_up(&[VK_SPACE]);
+        rig.ctx.look_at_watched();
+        assert_eq!(rig.phases(), vec![TapPhase::Released]);
+        rig.ctx.look_at_watched();
+        assert!(rig.phases().is_empty());
+        reads_up(&[]);
+    }
+
+    /// A press still held back when the timer reads its key up stays
+    /// watched: its hold time makes it a hold, and the next look ends that.
+    #[test]
+    fn a_held_back_press_found_up_ends_once_its_hold_time_made_it_a_hold() {
+        reads_up(&[]);
+        let rig = Rig::new("Ctrl+Space", &[]);
+        assert!(rig.send(
+            CGEventType::KeyDown,
+            VK_SPACE,
+            false,
+            CGEventFlags::MaskControl,
+            10
+        ));
+        reads_up(&[VK_SPACE]);
+        rig.ctx.look_at_watched();
+        assert_eq!(rig.phases(), vec![TapPhase::Pressed]);
+        rig.hold_time_passes();
+        assert_eq!(rig.phases(), vec![TapPhase::Held]);
+        rig.ctx.look_at_watched();
+        assert_eq!(rig.phases(), vec![TapPhase::Released]);
+        reads_up(&[]);
+    }
+
+    /// Tap-through paused: a press is a hold at once. Its key-up lost, a
+    /// fresh press on the hardware ends the old hold and is a hold of its
+    /// own, which its key-up ends.
+    #[test]
+    fn a_fresh_press_after_a_lost_key_up_is_a_hold_of_its_own() {
+        reads_up(&[]);
+        let rig = Rig::paused("Ctrl+Space");
+        assert!(rig.send(
+            CGEventType::KeyDown,
+            VK_SPACE,
+            false,
+            CGEventFlags::MaskControl,
+            10
+        ));
+        assert_eq!(rig.phases(), vec![TapPhase::Pressed, TapPhase::Held]);
+        assert!(rig.send(
+            CGEventType::KeyDown,
+            VK_SPACE,
+            false,
+            CGEventFlags::MaskControl,
+            2_000
+        ));
+        assert_eq!(
+            rig.phases(),
+            vec![TapPhase::Released, TapPhase::Pressed, TapPhase::Held]
+        );
+        assert!(rig.key(VK_SPACE, Up, 2_500));
+        assert_eq!(rig.phases(), vec![TapPhase::Released]);
+    }
+
+    /// Ctrl+Space as a tap-through hold: Ctrl lifted (and pressed again)
+    /// before the hold time decides nothing, the hold time makes it the
+    /// hotkey's, and Space's key-up ends it.
+    #[test]
+    fn lifting_the_modifier_of_a_held_back_combination_decides_nothing() {
+        const VK_CONTROL: u16 = 0x3B;
+        let rig = Rig::new("Ctrl+Space", &[]);
+        let ctrl = |down: bool, at: u64| {
+            let flags = if down {
+                CGEventFlags::MaskControl
+            } else {
+                CGEventFlags::empty()
+            };
+            rig.send(CGEventType::FlagsChanged, VK_CONTROL, false, flags, at)
+        };
+        assert!(!ctrl(true, 0));
+        assert!(rig.send(
+            CGEventType::KeyDown,
+            VK_SPACE,
+            false,
+            CGEventFlags::MaskControl,
+            10
+        ));
+        assert!(!ctrl(false, 60), "Ctrl's own release passes");
+        assert!(!ctrl(true, 120));
+        assert!(!ctrl(false, 180));
+        assert!(posted().is_empty(), "nothing went out as a tap");
+        assert_eq!(rig.phases(), vec![TapPhase::Pressed]);
+        rig.hold_time_passes();
+        assert_eq!(rig.phases(), vec![TapPhase::Held]);
+        assert!(rig.key(VK_SPACE, Up, 900), "its key-up stays ours");
+        assert_eq!(rig.phases(), vec![TapPhase::Released]);
     }
 
     #[test]
