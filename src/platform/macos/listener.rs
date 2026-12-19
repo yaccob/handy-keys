@@ -3073,6 +3073,8 @@ mod tap_through_tests {
 
     thread_local! {
         static POSTED: RefCell<Vec<Posted>> = const { RefCell::new(Vec::new()) };
+        /// The flags of each event in [`POSTED`], in the same order.
+        static POSTED_FLAGS: RefCell<Vec<CGEventFlags>> = const { RefCell::new(Vec::new()) };
     }
 
     fn record_post(_proxy: CGEventTapProxy, event: &CGEvent) {
@@ -3084,10 +3086,17 @@ mod tap_through_tests {
         let marked = CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUserData)
             == REPLAY_MARKER;
         POSTED.with(|p| p.borrow_mut().push((keycode, down, repeat, marked)));
+        POSTED_FLAGS.with(|p| p.borrow_mut().push(CGEvent::flags(Some(event))));
     }
 
     fn posted() -> Vec<Posted> {
-        POSTED.with(|p| p.borrow_mut().drain(..).collect())
+        posted_with_flags().into_iter().map(|(p, _)| p).collect()
+    }
+
+    /// [`posted`] with each event's flags.
+    fn posted_with_flags() -> Vec<(Posted, CGEventFlags)> {
+        let flags: Vec<CGEventFlags> = POSTED_FLAGS.with(|p| p.borrow_mut().drain(..).collect());
+        POSTED.with(|p| p.borrow_mut().drain(..).zip(flags).collect())
     }
 
     /// The test events carry their time in nanoseconds.
@@ -3695,6 +3704,290 @@ mod tap_through_tests {
             CGEventFlags::empty(),
             30
         ));
+    }
+
+    const VK_COMMAND: u16 = 0x37;
+    const VK_LEFT_SHIFT: u16 = 0x38;
+
+    /// The caller's paste as Enigo sends it on macOS: ⌘ down, V down and
+    /// up, ⌘ up, each posted by this process with the flags Enigo sets, ⌘
+    /// as `modifier_as` (the tap sees a flags change; a key-down and key-up
+    /// of the modifier's code where the system leaves it as posted). Around
+    /// it, `during` runs while ⌘ is down, as a key typed in that moment.
+    fn own_paste(rig: &Rig, modifier_as: CGEventType, at_ms: u64, during: impl FnOnce(u64)) {
+        let (down, up) = if modifier_as == CGEventType::FlagsChanged {
+            (CGEventType::FlagsChanged, CGEventType::FlagsChanged)
+        } else {
+            (CGEventType::KeyDown, CGEventType::KeyUp)
+        };
+        let cmd = CGEventFlags::MaskCommand;
+        rig.send_from(this_process(), down, VK_COMMAND, false, cmd, at_ms);
+        rig.send_from(
+            this_process(),
+            CGEventType::KeyDown,
+            VK_V,
+            false,
+            cmd,
+            at_ms + 1,
+        );
+        during(at_ms + 2);
+        rig.send_from(
+            this_process(),
+            CGEventType::KeyUp,
+            VK_V,
+            false,
+            cmd,
+            at_ms + 3,
+        );
+        rig.send_from(
+            this_process(),
+            up,
+            VK_COMMAND,
+            false,
+            CGEventFlags::empty(),
+            at_ms + 4,
+        );
+    }
+
+    /// A closed sluice as DanyWhere sets it: a key with ⌘ or ⌃ waits in
+    /// order like any other.
+    fn sluiced_as_a_dictation() -> (Rig, MacSluice) {
+        let (rig, shared) = sluiced(&[], false);
+        shared.state.lock().unwrap().set_config(SluiceConfig {
+            commands: crate::sluice::Interrupt::Hold,
+            clicks: crate::sluice::Interrupt::FlushFirst,
+            ..SluiceConfig::default()
+        });
+        (rig, shared)
+    }
+
+    /// What a closed sluice lets out, posted, with each event's flags.
+    fn let_out(rig: &Rig, shared: &MacSluice) -> Vec<(Posted, CGEventFlags)> {
+        posted();
+        let out = shared.state.lock().unwrap().forget();
+        rig.ctx.post_replays(std::ptr::null_mut(), out);
+        posted_with_flags()
+    }
+
+    const PERSONS_MODIFIERS: [CGEventFlags; 4] = [
+        CGEventFlags::MaskCommand,
+        CGEventFlags::MaskControl,
+        CGEventFlags::MaskAlternate,
+        CGEventFlags::MaskShift,
+    ];
+
+    fn person_modifiers(flags: CGEventFlags) -> Vec<CGEventFlags> {
+        PERSONS_MODIFIERS
+            .into_iter()
+            .filter(|m| flags.contains(*m))
+            .collect()
+    }
+
+    #[test]
+    fn a_key_typed_during_the_callers_paste_goes_out_without_its_command() {
+        for modifier_as in [CGEventType::FlagsChanged, CGEventType::KeyDown] {
+            let (rig, shared) = sluiced_as_a_dictation();
+            own_paste(&rig, modifier_as, 0, |at| {
+                // The hardware's "a" carries the ⌘ the system has down: the
+                // caller's.
+                assert!(
+                    rig.send(
+                        CGEventType::KeyDown,
+                        VK_A,
+                        false,
+                        CGEventFlags::MaskCommand,
+                        at
+                    ),
+                    "held"
+                );
+            });
+            assert!(rig.send(CGEventType::KeyUp, VK_A, false, CGEventFlags::empty(), 10));
+            let out = let_out(&rig, &shared);
+            assert_eq!(
+                out.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+                vec![(VK_A, true, false, true), (VK_A, false, false, true)],
+                "{modifier_as:?}"
+            );
+            for (p, flags) in out {
+                assert_eq!(
+                    person_modifiers(flags),
+                    vec![],
+                    "{modifier_as:?}: {p:?} goes out as typed, without the caller's ⌘"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_typed_during_the_callers_paste_keeps_the_persons_own_modifiers() {
+        let (rig, shared) = sluiced_as_a_dictation();
+        // The person holds Shift (the hardware's flags change)...
+        rig.send(
+            CGEventType::FlagsChanged,
+            VK_LEFT_SHIFT,
+            false,
+            CGEventFlags::MaskShift,
+            0,
+        );
+        own_paste(&rig, CGEventType::FlagsChanged, 10, |at| {
+            // ...and types "A" while the caller's ⌘ is down too.
+            rig.send(
+                CGEventType::KeyDown,
+                VK_A,
+                false,
+                CGEventFlags::MaskShift | CGEventFlags::MaskCommand,
+                at,
+            );
+        });
+        let out = let_out(&rig, &shared);
+        assert_eq!(out.len(), 1);
+        assert_eq!(person_modifiers(out[0].1), vec![CGEventFlags::MaskShift]);
+    }
+
+    #[test]
+    fn a_command_the_person_holds_through_the_callers_paste_stays_theirs() {
+        let (rig, shared) = sluiced_as_a_dictation();
+        // The person's ⌘ goes down before the caller's paste...
+        rig.send(
+            CGEventType::FlagsChanged,
+            VK_COMMAND,
+            false,
+            CGEventFlags::MaskCommand,
+            0,
+        );
+        rig.send_from(
+            this_process(),
+            CGEventType::FlagsChanged,
+            VK_COMMAND,
+            false,
+            CGEventFlags::MaskCommand,
+            10,
+        );
+        rig.send(
+            CGEventType::KeyDown,
+            VK_A,
+            false,
+            CGEventFlags::MaskCommand,
+            12,
+        );
+        // ...and the caller's ⌘ goes up while the person's stays down.
+        rig.send_from(
+            this_process(),
+            CGEventType::FlagsChanged,
+            VK_COMMAND,
+            false,
+            CGEventFlags::empty(),
+            14,
+        );
+        rig.send(
+            CGEventType::KeyDown,
+            VK_C,
+            false,
+            CGEventFlags::MaskCommand,
+            16,
+        );
+        let out = let_out(&rig, &shared);
+        assert_eq!(out.len(), 2, "{out:?}");
+        for (p, flags) in out {
+            assert_eq!(
+                person_modifiers(flags),
+                vec![CGEventFlags::MaskCommand],
+                "{p:?}: the person's ⌘ stays"
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_the_person_presses_after_the_callers_paste_is_theirs() {
+        let (rig, shared) = sluiced_as_a_dictation();
+        own_paste(&rig, CGEventType::FlagsChanged, 0, |_| {});
+        rig.send(
+            CGEventType::FlagsChanged,
+            VK_COMMAND,
+            false,
+            CGEventFlags::MaskCommand,
+            10,
+        );
+        rig.send(
+            CGEventType::KeyDown,
+            VK_C,
+            false,
+            CGEventFlags::MaskCommand,
+            12,
+        );
+        let out = let_out(&rig, &shared);
+        assert_eq!(out.len(), 1);
+        assert_eq!(person_modifiers(out[0].1), vec![CGEventFlags::MaskCommand]);
+    }
+
+    /// [`Rig::send_from`] for an event carrying [`REPLAY_MARKER`].
+    fn send_marked(
+        rig: &Rig,
+        pid: i64,
+        event_type: CGEventType,
+        keycode: u16,
+        flags: CGEventFlags,
+    ) {
+        let event = CGEvent::new_keyboard_event(None, keycode, event_type != CGEventType::KeyUp)
+            .expect("keyboard event");
+        CGEvent::set_type(Some(&event), event_type);
+        CGEvent::set_flags(Some(&event), flags);
+        CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUnixProcessID, pid);
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            CGEventField::EventSourceUserData,
+            REPLAY_MARKER,
+        );
+        let returned = unsafe {
+            event_tap_callback(
+                std::ptr::null_mut(),
+                event_type,
+                NonNull::from(&*event),
+                &rig.ctx as *const CallbackCtx as *mut c_void,
+            )
+        };
+        assert!(!returned.is_null(), "a marked event passes");
+    }
+
+    #[test]
+    fn a_key_typed_during_the_callers_own_marked_keys_goes_out_without_their_command() {
+        // The caller's ⌘↩ after its text, with the marker that lets it pass.
+        let (rig, shared) = sluiced_as_a_dictation();
+        let cmd = CGEventFlags::MaskCommand;
+        send_marked(
+            &rig,
+            this_process(),
+            CGEventType::FlagsChanged,
+            VK_COMMAND,
+            cmd,
+        );
+        assert!(rig.send(CGEventType::KeyDown, VK_A, false, cmd, 10), "held");
+        send_marked(
+            &rig,
+            this_process(),
+            CGEventType::FlagsChanged,
+            VK_COMMAND,
+            CGEventFlags::empty(),
+        );
+        let out = let_out(&rig, &shared);
+        assert_eq!(out.len(), 1);
+        assert_eq!(person_modifiers(out[0].1), vec![]);
+    }
+
+    #[test]
+    fn the_taps_own_copy_of_the_persons_command_stays_theirs() {
+        let (rig, shared) = sluiced_as_a_dictation();
+        let cmd = CGEventFlags::MaskCommand;
+        rig.send(CGEventType::FlagsChanged, VK_COMMAND, false, cmd, 0);
+        // The tap sends a copy of it on behind what it let out: whichever
+        // process the copy names, it is the person's.
+        for pid in [0, this_process()] {
+            send_marked(&rig, pid, CGEventType::FlagsChanged, VK_COMMAND, cmd);
+        }
+        rig.send(CGEventType::KeyDown, VK_C, false, cmd, 10);
+        let out = let_out(&rig, &shared);
+        assert_eq!(out.len(), 1);
+        assert_eq!(person_modifiers(out[0].1), vec![CGEventFlags::MaskCommand]);
     }
 
     #[test]

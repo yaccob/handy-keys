@@ -2071,6 +2071,105 @@ mod tests {
         assert_eq!(control.state(), SluiceState::Closed { held: 0 });
     }
 
+    /// The keys that go down on the desktop around each press of `code`:
+    /// what is down on any clone when its key-down goes out.
+    fn down_around(out: &Out, code: KeyCode) -> Vec<Vec<u16>> {
+        let mut down: Vec<(PathBuf, u16)> = Vec::new();
+        let mut around = Vec::new();
+        for (p, c, value) in out {
+            if *c == code.0 && *value == 1 {
+                let mut codes: Vec<u16> = down.iter().map(|(_, c)| *c).collect();
+                codes.sort();
+                around.push(codes);
+            }
+            let k = (p.clone(), *c);
+            match value {
+                1 => {
+                    if !down.contains(&k) {
+                        down.push(k)
+                    }
+                }
+                0 => down.retain(|d| d != &k),
+                _ => {}
+            }
+        }
+        around
+    }
+
+    /// The caller's paste through dotool's keyboard (number 2): Ctrl down,
+    /// V down and up, Ctrl up; `during` runs while its Ctrl is down.
+    fn own_paste(
+        state: &mut LinuxState,
+        out: &mut Out,
+        during: impl FnOnce(&mut LinuxState, &mut Out),
+    ) {
+        let dotool = "dotool keyboard";
+        type_on(state, out, 2, dotool, KeyCode::KEY_LEFTCTRL, KEY_PRESSED);
+        type_on(state, out, 2, dotool, KeyCode::KEY_V, KEY_PRESSED);
+        during(state, out);
+        type_on(state, out, 2, dotool, KeyCode::KEY_V, KEY_RELEASED);
+        type_on(state, out, 2, dotool, KeyCode::KEY_LEFTCTRL, KEY_RELEASED);
+    }
+
+    #[test]
+    fn a_key_typed_during_the_callers_paste_goes_out_without_its_ctrl() {
+        let (mut state, sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        own_paste(&mut state, &mut out, |state, out| {
+            type_key(state, out, KeyCode::KEY_A, KEY_PRESSED);
+        });
+        type_key(&mut state, &mut out, KeyCode::KEY_A, KEY_RELEASED);
+        assert_eq!(control.state(), SluiceState::Closed { held: 2 });
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(
+            down_around(&out, KeyCode::KEY_A),
+            vec![Vec::<u16>::new()],
+            "the caller's Ctrl went out around the key: {out:?}"
+        );
+        assert_eq!(still_down(&out), vec![], "{out:?}");
+    }
+
+    #[test]
+    fn a_key_typed_during_the_callers_paste_keeps_the_persons_own_modifiers() {
+        let (mut state, sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        type_key(&mut state, &mut out, KeyCode::KEY_LEFTSHIFT, KEY_PRESSED);
+        own_paste(&mut state, &mut out, |state, out| {
+            type_key(state, out, KeyCode::KEY_A, KEY_PRESSED);
+            type_key(state, out, KeyCode::KEY_A, KEY_RELEASED);
+        });
+        type_key(&mut state, &mut out, KeyCode::KEY_LEFTSHIFT, KEY_RELEASED);
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(
+            down_around(&out, KeyCode::KEY_A),
+            vec![vec![KeyCode::KEY_LEFTSHIFT.0]],
+            "{out:?}"
+        );
+        assert_eq!(still_down(&out), vec![], "{out:?}");
+    }
+
+    #[test]
+    fn a_ctrl_the_person_holds_during_the_callers_paste_stays_theirs() {
+        let (mut state, sluice, control) = sluiced(&[]);
+        let mut out = Vec::new();
+        type_key(&mut state, &mut out, KeyCode::KEY_LEFTCTRL, KEY_PRESSED);
+        own_paste(&mut state, &mut out, |state, out| {
+            type_key(state, out, KeyCode::KEY_C, KEY_PRESSED);
+            type_key(state, out, KeyCode::KEY_C, KEY_RELEASED);
+        });
+        type_key(&mut state, &mut out, KeyCode::KEY_LEFTCTRL, KEY_RELEASED);
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(
+            down_around(&out, KeyCode::KEY_C),
+            vec![vec![KeyCode::KEY_LEFTCTRL.0]],
+            "{out:?}"
+        );
+        assert_eq!(still_down(&out), vec![], "{out:?}");
+    }
+
     #[test]
     fn a_key_down_before_closing_keeps_its_key_up_and_repeats() {
         let (mut state, _sluice, control) = sluiced(&[]);
