@@ -338,7 +338,7 @@ pub(crate) fn spawn(
     };
     // Adopt modifiers physically held right now (e.g. the listener was
     // started from a hotkey press) so they ride along on the next event.
-    state.listener.current_modifiers = physical_modifiers(&devices);
+    adopt(&mut state, &held_modifiers(&devices));
 
     let handle = thread::spawn(move || {
         run_loop(devices, inotify, grab, state, thread_running);
@@ -661,6 +661,41 @@ fn held_keys(devices: &[OpenDevice]) -> Option<evdev::AttributeSet<KeyCode>> {
     Some(held)
 }
 
+/// The modifiers one open keyboard holds down now, by the kernel's key
+/// state (EVIOCGKEY), with the keyboard's name, by which the caller's own
+/// keyboards are told apart.
+#[derive(Debug, Clone)]
+struct HeldOn {
+    path: PathBuf,
+    name: String,
+    modifiers: Modifiers,
+}
+
+/// What each open keyboard holds down now ([`HeldOn`]).
+fn held_modifiers(devices: &[OpenDevice]) -> Vec<HeldOn> {
+    devices
+        .iter()
+        .map(|device| HeldOn {
+            path: device.path.clone(),
+            name: device.name.clone(),
+            modifiers: physical_modifiers(std::slice::from_ref(device)),
+        })
+        .collect()
+}
+
+/// The modifiers any of the keyboards holds down.
+fn all_held(held: &[HeldOn]) -> Modifiers {
+    held.iter()
+        .fold(Modifiers::empty(), |all, on| all | on.modifiers)
+}
+
+/// Adopt the modifiers keyboards hold down that the listener never heard
+/// go down (at its start, or a keyboard that just appeared): silently, so
+/// they ride along on the next event.
+fn adopt(state: &mut LinuxState, held: &[HeldOn]) {
+    state.listener.current_modifiers |= all_held(held);
+}
+
 /// Snapshot which tracked modifier keys are physically held right now,
 /// per the kernel's own key state (EVIOCGKEY), across all open devices.
 fn physical_modifiers(devices: &[OpenDevice]) -> Modifiers {
@@ -684,17 +719,23 @@ fn physical_modifiers(devices: &[OpenDevice]) -> Modifiers {
 /// silently and ride along on the next real event.
 #[cfg(test)]
 fn reconcile_modifiers(state: &mut LinuxState, physical: Modifiers) {
-    reconcile(state, physical, |_| true);
+    let held = [HeldOn {
+        path: PathBuf::new(),
+        name: String::new(),
+        modifiers: physical,
+    }];
+    reconcile(state, &held, |_| true);
 }
 
 /// Reconcile tracked modifiers and the keys reported down against the
-/// kernel's key state: `physical` modifiers held, and whether the key of an
-/// evdev code is held on any open device (`key_held`).
+/// kernel's key state: the modifiers each open keyboard holds (`held`),
+/// and whether the key of an evdev code is held on any open device
+/// (`key_held`).
 ///
 /// A key reported down and no longer held anywhere gets a synthetic key-up,
 /// ahead of the modifiers' releases, so the manager ends its hotkey as if
 /// its main key had gone up.
-fn reconcile(state: &mut LinuxState, physical: Modifiers, mut key_held: impl FnMut(u16) -> bool) {
+fn reconcile(state: &mut LinuxState, held: &[HeldOn], mut key_held: impl FnMut(u16) -> bool) {
     let modifiers = state.listener.current_modifiers;
     for event in state
         .reported
@@ -703,11 +744,12 @@ fn reconcile(state: &mut LinuxState, physical: Modifiers, mut key_held: impl FnM
         let _ = state.listener.event_sender.send(event);
     }
     state.blocked_keys.retain(|code| key_held(code.code()));
-    reconcile_tracked_modifiers(state, physical);
+    reconcile_tracked_modifiers(state, held);
 }
 
 /// The modifiers' half of [`reconcile`].
-fn reconcile_tracked_modifiers(state: &mut LinuxState, physical: Modifiers) {
+fn reconcile_tracked_modifiers(state: &mut LinuxState, held: &[HeldOn]) {
+    let physical = all_held(held);
     for event in release_events(
         state.listener.current_modifiers,
         stale_modifiers(state.listener.current_modifiers, physical),
@@ -836,7 +878,7 @@ fn run_loop(
 
         if needs_reconcile {
             let held = held_keys(&devices);
-            reconcile(&mut state, physical_modifiers(&devices), |code| {
+            reconcile(&mut state, &held_modifiers(&devices), |code| {
                 held.as_ref()
                     .is_none_or(|keys| keys.contains(KeyCode::new(code)))
             });
@@ -1694,7 +1736,7 @@ fn try_add_device(
     if let Ok(Some(device)) = open_device(path, grab) {
         // Adopt modifiers already held on the new device silently, same as
         // reconciliation does for missed presses.
-        state.listener.current_modifiers |= physical_modifiers(std::slice::from_ref(&device));
+        adopt(state, &held_modifiers(std::slice::from_ref(&device)));
         devices.push(device);
     }
 }
@@ -1929,8 +1971,21 @@ mod tests {
     /// in order and whose clicks send what is held first (as DanyWhere sets
     /// it), and the sluice's control.
     fn sluiced(hotkeys: &[&str]) -> (LinuxState, Arc<LinuxSluice>, LinuxSluiceControl) {
+        let (state, sluice, control, _rx) = sluiced_hearing(hotkeys);
+        (state, sluice, control)
+    }
+
+    /// [`sluiced`], with what the manager hears.
+    fn sluiced_hearing(
+        hotkeys: &[&str],
+    ) -> (
+        LinuxState,
+        Arc<LinuxSluice>,
+        LinuxSluiceControl,
+        Receiver<KeyEvent>,
+    ) {
         let hotkeys: Vec<Hotkey> = hotkeys.iter().map(|h| h.parse().unwrap()).collect();
-        let (mut state, _rx, _) = state_and_receiver_with(&hotkeys);
+        let (mut state, rx, _) = state_and_receiver_with(&hotkeys);
         let sluice = LinuxSluice::new().expect("eventfd");
         state.sluice = Some(Arc::clone(&sluice));
         let control = LinuxSluiceControl(Arc::clone(&sluice));
@@ -1946,7 +2001,7 @@ mod tests {
             Instant::now() + Duration::from_secs(600),
         );
         control.close();
-        (state, sluice, control)
+        (state, sluice, control, rx)
     }
 
     fn kb(n: u8) -> PathBuf {
@@ -2728,16 +2783,16 @@ mod tests {
         process_key(&mut state, KeyCode::KEY_TAB, KEY_PRESSED);
         let _: Vec<_> = rx.try_iter().collect();
         let tab = KeyCode::KEY_TAB.code();
-        reconcile(&mut state, Modifiers::empty(), |code| code == tab);
+        reconcile(&mut state, &[], |code| code == tab);
         let events: Vec<_> = rx.try_iter().map(|e| (e.key, e.is_key_down)).collect();
         assert_eq!(events[0], (Some(Key::Return), false));
         assert!(events[1..].iter().all(|(key, _)| key.is_none()));
-        reconcile(&mut state, Modifiers::empty(), |code| code == tab);
+        reconcile(&mut state, &[], |code| code == tab);
         assert!(rx.try_iter().all(|e| e.key.is_none()));
         // A key that went up by itself is not reported again.
         process_key(&mut state, KeyCode::KEY_TAB, KEY_RELEASED);
         let _: Vec<_> = rx.try_iter().collect();
-        reconcile(&mut state, Modifiers::empty(), |_| false);
+        reconcile(&mut state, &[], |_| false);
         assert_eq!(rx.try_iter().count(), 0);
     }
 
@@ -3162,6 +3217,15 @@ mod tests {
         (state, sluice, control, phases)
     }
 
+    /// The deadline watcher's tick, long after every hold time.
+    fn hold_time_passes(state: &LinuxState) {
+        let tap = state.tap.as_ref().unwrap();
+        let mut shared = tap.shared.state.lock().unwrap();
+        for e in shared.on_deadline(Instant::now() + Duration::from_secs(60)) {
+            (tap.report)(e);
+        }
+    }
+
     /// [`type_key`] at `ms`, with what the listener's thread sends of a
     /// tapped press too (`KeyVerdict::replay`, which `drain_device` emits
     /// before anything the sluice lets out).
@@ -3268,12 +3332,17 @@ mod tests {
         let mut out = Vec::new();
         type_at(&mut state, &mut out, KeyCode::KEY_SPACE, KEY_PRESSED, 0);
         own_paste(&mut state, &mut out, |_, _| {});
+        hold_time_passes(&state);
         assert_eq!(
             *phases.lock().unwrap(),
-            vec![TapPhase::Pressed],
+            vec![TapPhase::Pressed, TapPhase::Held],
             "the caller's own paste made the person's hold a tap"
         );
         assert_eq!(control.state(), SluiceState::Closed { held: 0 });
+        assert!(
+            !out.iter().any(|(_, c, _)| *c == KeyCode::KEY_SPACE.0),
+            "the hold key's Space reached the desktop: {out:?}"
+        );
     }
 
     #[test]
@@ -3297,7 +3366,7 @@ mod tests {
     fn a_hotkey_the_person_presses_during_the_callers_paste_fires() {
         // A hotkey on Shift+C, and the person types Shift+C while dotool's
         // Ctrl is down: their hotkey, not a Ctrl+Shift+C nobody pressed.
-        let (mut state, _sluice, control) = sluiced(&["Shift+C"]);
+        let (mut state, _sluice, control, heard) = sluiced_hearing(&["Shift+C"]);
         let mut out = Vec::new();
         own_paste(&mut state, &mut out, |state, out| {
             type_key(state, out, KeyCode::KEY_LEFTSHIFT, KEY_PRESSED);
@@ -3305,6 +3374,13 @@ mod tests {
             type_key(state, out, KeyCode::KEY_C, KEY_RELEASED);
             type_key(state, out, KeyCode::KEY_LEFTSHIFT, KEY_RELEASED);
         });
+        // The manager hears Shift+C, once, as the person pressed it.
+        let presses: Vec<Modifiers> = heard
+            .try_iter()
+            .filter(|e| e.key == Some(Key::C) && e.is_key_down)
+            .map(|e| e.modifiers)
+            .collect();
+        assert_eq!(presses, vec![Modifiers::SHIFT_LEFT]);
         assert_eq!(
             control.state(),
             SluiceState::Closed { held: 0 },
@@ -3362,5 +3438,269 @@ mod tests {
                 space(0),
             ]
         );
+    }
+
+    const DOTOOL: &str = "dotool keyboard";
+
+    /// What a keyboard holds down, as the kernel's key state says it.
+    fn held_on(n: u8, name: &str, modifiers: Modifiers) -> HeldOn {
+        HeldOn {
+            path: kb(n),
+            name: name.to_string(),
+            modifiers,
+        }
+    }
+
+    /// The person holds Ctrl across the caller's paste (they are about to
+    /// press Ctrl+C): the caller's Ctrl going up is not theirs going up, so
+    /// their hotkey on Ctrl+C fires afterwards.
+    #[test]
+    fn the_persons_ctrl_held_across_the_callers_paste_stays_theirs() {
+        let (mut state, _sluice, control) = sluiced(&["Ctrl+C"]);
+        let mut out = Vec::new();
+        type_key(&mut state, &mut out, KeyCode::KEY_LEFTCTRL, KEY_PRESSED);
+        own_paste(&mut state, &mut out, |_, _| {});
+        out.clear();
+        type_key(&mut state, &mut out, KeyCode::KEY_C, KEY_PRESSED);
+        assert_eq!(
+            state.persons_modifiers(false),
+            Modifiers::CTRL_LEFT,
+            "the person's Ctrl went with the caller's"
+        );
+        assert_eq!(
+            (control.state(), out),
+            (SluiceState::Closed { held: 0 }, vec![]),
+            "the person's Ctrl+C was no hotkey's press: held as a key"
+        );
+    }
+
+    /// The same with Shift while the caller types its text (dotool's
+    /// Shift for a capital letter): the person's Shift+C stays theirs.
+    #[test]
+    fn the_persons_shift_held_across_the_callers_typing_stays_theirs() {
+        let (mut state, _sluice, control) = sluiced(&["Shift+C"]);
+        let mut out = Vec::new();
+        type_key(&mut state, &mut out, KeyCode::KEY_LEFTSHIFT, KEY_PRESSED);
+        for (code, value) in [
+            (KeyCode::KEY_LEFTSHIFT, KEY_PRESSED),
+            (KeyCode::KEY_H, KEY_PRESSED),
+            (KeyCode::KEY_H, KEY_RELEASED),
+            (KeyCode::KEY_LEFTSHIFT, KEY_RELEASED),
+        ] {
+            type_on(&mut state, &mut out, 2, DOTOOL, code, value);
+        }
+        out.clear();
+        type_key(&mut state, &mut out, KeyCode::KEY_C, KEY_PRESSED);
+        assert_eq!(
+            (control.state(), out),
+            (SluiceState::Closed { held: 0 }, vec![]),
+            "the person's Shift+C was no hotkey's press: held as a key"
+        );
+    }
+
+    /// The same with the hold key: Ctrl+Space the person types after the
+    /// caller's paste, their Ctrl held since before it, is no press of a
+    /// hold key on Space alone.
+    #[test]
+    fn ctrl_space_after_the_callers_paste_is_no_press_of_the_hold_key() {
+        let (mut state, _sluice, _control, phases) = sluiced_with_space(&[]);
+        let mut out = Vec::new();
+        type_at(&mut state, &mut out, KeyCode::KEY_LEFTCTRL, KEY_PRESSED, 0);
+        own_paste(&mut state, &mut out, |_, _| {});
+        type_at(&mut state, &mut out, KeyCode::KEY_SPACE, KEY_PRESSED, 100);
+        assert_eq!(
+            *phases.lock().unwrap(),
+            vec![],
+            "Ctrl+Space was taken as a press of the hold key Space"
+        );
+    }
+
+    /// What the manager hears: the person's Ctrl down, and no release of it
+    /// while they hold it, whatever the caller's Ctrl does meanwhile.
+    #[test]
+    fn the_manager_hears_no_release_of_a_ctrl_the_person_holds() {
+        let (mut state, _sluice, _control, heard) = sluiced_hearing(&[]);
+        let mut out = Vec::new();
+        type_key(&mut state, &mut out, KeyCode::KEY_LEFTCTRL, KEY_PRESSED);
+        own_paste(&mut state, &mut out, |_, _| {});
+        let changes: Vec<bool> = heard
+            .try_iter()
+            .filter(|e| e.changed_modifier.is_some())
+            .map(|e| e.is_key_down)
+            .collect();
+        assert_eq!(changes, vec![true], "the manager heard Ctrl go up");
+        type_key(&mut state, &mut out, KeyCode::KEY_LEFTCTRL, KEY_RELEASED);
+        let changes: Vec<bool> = heard
+            .try_iter()
+            .filter(|e| e.changed_modifier.is_some())
+            .map(|e| e.is_key_down)
+            .collect();
+        assert_eq!(changes, vec![false], "the person's release");
+    }
+
+    /// The person presses Ctrl while the caller's is down already: theirs
+    /// is a change of their modifiers, which a held-back Space goes out
+    /// ahead of as a tap, as at any other moment.
+    #[test]
+    fn a_ctrl_the_person_presses_while_the_callers_is_down_ends_a_held_back_space() {
+        let (mut state, sluice, control, phases) = sluiced_with_space(&[]);
+        control.open(Release::Drop);
+        let mut out = Vec::new();
+        type_at(&mut state, &mut out, KeyCode::KEY_SPACE, KEY_PRESSED, 0);
+        type_on(
+            &mut state,
+            &mut out,
+            2,
+            DOTOOL,
+            KeyCode::KEY_LEFTCTRL,
+            KEY_PRESSED,
+        );
+        type_at(&mut state, &mut out, KeyCode::KEY_LEFTCTRL, KEY_PRESSED, 50);
+        assert_eq!(
+            *phases.lock().unwrap(),
+            vec![TapPhase::Pressed, TapPhase::Tapped],
+            "the person's Ctrl left the Space undecided"
+        );
+        drop(sluice);
+    }
+
+    /// A Ctrl the person held when the listener started (or when their
+    /// keyboard was plugged in, or adopted after a SYN_DROPPED) is theirs
+    /// during the caller's paste too.
+    #[test]
+    fn an_adopted_ctrl_of_the_persons_stays_theirs_during_the_paste() {
+        let (mut state, _sluice, control) = sluiced(&["Ctrl+C"]);
+        let person = "AT Translated Set 2 keyboard";
+        // As a reconciliation adopts.
+        reconcile_tracked_modifiers(
+            &mut state,
+            &[
+                held_on(1, person, Modifiers::CTRL_LEFT),
+                held_on(2, DOTOOL, Modifiers::empty()),
+            ],
+        );
+        let mut out = Vec::new();
+        own_paste(&mut state, &mut out, |state, out| {
+            type_key(state, out, KeyCode::KEY_C, KEY_PRESSED);
+            type_key(state, out, KeyCode::KEY_C, KEY_RELEASED);
+        });
+        assert_eq!(
+            control.state(),
+            SluiceState::Closed { held: 0 },
+            "the person's Ctrl+C was held as a plain c, not taken by its hotkey"
+        );
+    }
+
+    /// The same for a Ctrl adopted with the person's keyboard as it
+    /// appears.
+    #[test]
+    fn a_ctrl_adopted_with_the_persons_keyboard_stays_theirs_during_the_paste() {
+        let (mut state, _sluice, control) = sluiced(&["Ctrl+C"]);
+        adopt(
+            &mut state,
+            &[held_on(
+                1,
+                "AT Translated Set 2 keyboard",
+                Modifiers::CTRL_LEFT,
+            )],
+        );
+        let mut out = Vec::new();
+        own_paste(&mut state, &mut out, |state, out| {
+            type_key(state, out, KeyCode::KEY_C, KEY_PRESSED);
+            type_key(state, out, KeyCode::KEY_C, KEY_RELEASED);
+        });
+        assert_eq!(
+            control.state(),
+            SluiceState::Closed { held: 0 },
+            "the person's Ctrl+C was held as a plain c, not taken by its hotkey"
+        );
+    }
+
+    /// dotool's keyboard is opened when its Ctrl is already down (the node
+    /// appears, udev opens it up, the listener adopts what it holds): the
+    /// listener never heard that Ctrl's press, and it is still the caller's.
+    #[test]
+    fn a_ctrl_the_callers_keyboard_held_when_it_appeared_is_the_callers() {
+        let (mut state, _sluice, control) = sluiced(&["Ctrl+A"]);
+        adopt(&mut state, &[held_on(2, DOTOOL, Modifiers::CTRL_LEFT)]);
+        let mut out = Vec::new();
+        type_on(&mut state, &mut out, 2, DOTOOL, KeyCode::KEY_V, KEY_PRESSED);
+        type_key(&mut state, &mut out, KeyCode::KEY_A, KEY_PRESSED);
+        type_key(&mut state, &mut out, KeyCode::KEY_A, KEY_RELEASED);
+        assert_eq!(
+            control.state(),
+            SluiceState::Closed { held: 2 },
+            "the hotkey on Ctrl+A took the person's plain a"
+        );
+    }
+
+    /// A reconciliation finds the caller's keyboard holding Ctrl that the
+    /// listener lost (a SYN_DROPPED): it is the caller's.
+    #[test]
+    fn a_ctrl_the_callers_keyboard_holds_at_a_reconciliation_is_the_callers() {
+        let (mut state, _sluice, control) = sluiced(&["Ctrl+A"]);
+        let mut out = Vec::new();
+        type_on(&mut state, &mut out, 2, DOTOOL, KeyCode::KEY_V, KEY_PRESSED);
+        type_on(
+            &mut state,
+            &mut out,
+            2,
+            DOTOOL,
+            KeyCode::KEY_V,
+            KEY_RELEASED,
+        );
+        reconcile_tracked_modifiers(
+            &mut state,
+            &[
+                held_on(1, "AT Translated Set 2 keyboard", Modifiers::empty()),
+                held_on(2, DOTOOL, Modifiers::CTRL_LEFT),
+            ],
+        );
+        type_key(&mut state, &mut out, KeyCode::KEY_A, KEY_PRESSED);
+        type_key(&mut state, &mut out, KeyCode::KEY_A, KEY_RELEASED);
+        assert_eq!(
+            control.state(),
+            SluiceState::Closed { held: 2 },
+            "the hotkey on Ctrl+A took the person's plain a"
+        );
+    }
+
+    /// A trigger hotkey the person presses while the caller's Ctrl is down
+    /// fires and so closes the sluice, as it does at any other moment.
+    #[test]
+    fn a_trigger_pressed_during_the_callers_paste_closes_the_sluice() {
+        let (mut state, _sluice, control) = sluiced(&["F9"]);
+        control.set_trigger("F9".parse().unwrap(), true);
+        control.open(Release::Drop);
+        assert_eq!(control.state(), SluiceState::Open);
+        let mut out = Vec::new();
+        own_paste(&mut state, &mut out, |state, out| {
+            type_key(state, out, KeyCode::KEY_F9, KEY_PRESSED);
+            type_key(state, out, KeyCode::KEY_F9, KEY_RELEASED);
+        });
+        assert!(
+            !out.iter().any(|(_, c, _)| *c == KeyCode::KEY_F9.0),
+            "the hotkey's F9 reached the desktop"
+        );
+        assert_eq!(
+            control.state(),
+            SluiceState::Closed { held: 0 },
+            "the trigger fired and left the sluice open"
+        );
+    }
+
+    /// The same for a mark key (an end key).
+    #[test]
+    fn a_mark_key_pressed_during_the_callers_paste_sets_the_mark() {
+        let (mut state, _sluice, control) = sluiced(&["F9"]);
+        control.set_mark_key("F9".parse().unwrap(), true);
+        let mut out = Vec::new();
+        type_key(&mut state, &mut out, KeyCode::KEY_A, KEY_PRESSED);
+        type_key(&mut state, &mut out, KeyCode::KEY_A, KEY_RELEASED);
+        own_paste(&mut state, &mut out, |state, out| {
+            type_key(state, out, KeyCode::KEY_F9, KEY_PRESSED);
+            type_key(state, out, KeyCode::KEY_F9, KEY_RELEASED);
+        });
+        assert_eq!(control.held_before_mark(), 2, "no mark was set");
     }
 }

@@ -473,6 +473,25 @@ struct CallbackCtx {
     /// Now, on the clock of [`CallbackCtx::clock`]: [`uptime_now`], or a
     /// test's.
     now: fn() -> Duration,
+    /// The modifiers down now, the hardware's and the system's, read where
+    /// the tap was off: [`system_modifier_states`], or a test's.
+    modifier_states: fn() -> ModifierStates,
+}
+
+/// The modifiers down now: on the hardware (`HIDSystemState`) and as the
+/// system combines them with what programs posted (`CombinedSessionState`).
+#[derive(Debug, Clone, Copy)]
+struct ModifierStates {
+    hid: CGEventFlags,
+    combined: CGEventFlags,
+}
+
+/// [`ModifierStates`] as the system says them now.
+fn system_modifier_states() -> ModifierStates {
+    ModifierStates {
+        hid: CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState),
+        combined: CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState),
+    }
 }
 
 /// Marker in `EventSourceUserData` of the events this listener sends on for
@@ -1427,11 +1446,8 @@ unsafe extern "C-unwind" fn event_tap_callback(
         }
         // Reconcile modifiers: we may have missed events while disabled.
         // (The key-ups of main keys reported down are the timer's.)
-        let combined = CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState);
-        ctx.own_modifiers.borrow_mut().reconcile(
-            CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState),
-            combined,
-        );
+        let ModifierStates { hid, combined } = (ctx.modifier_states)();
+        ctx.own_modifiers.borrow_mut().reconcile(hid, combined);
         if let Ok(mut state) = ctx.state.lock() {
             reconcile_modifiers(&mut state.current_modifiers, combined);
         }
@@ -1959,6 +1975,7 @@ fn run_event_tap(
         post: post_through_tap,
         clock: event_time,
         now: uptime_now,
+        modifier_states: system_modifier_states,
     }));
 
     let callback: CGEventTapCallBack = Some(event_tap_callback);
@@ -2084,6 +2101,27 @@ thread_local! {
     static KEY_READS: Cell<usize> = const { Cell::new(0) };
     /// A test's now, in milliseconds on the events' clock.
     static NOW_MS: Cell<u64> = const { Cell::new(0) };
+    /// The modifiers a test's system has down, the hardware's and the
+    /// combined ones.
+    static MODIFIER_STATES: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// [`system_modifier_states`] in tests: what [`modifiers_down`] set,
+/// nothing by default.
+#[cfg(test)]
+fn test_modifier_states() -> ModifierStates {
+    let (hid, combined) = MODIFIER_STATES.with(Cell::get);
+    ModifierStates {
+        hid: CGEventFlags(hid),
+        combined: CGEventFlags(combined),
+    }
+}
+
+/// Set the modifiers a test's system has down: on the hardware, and
+/// combined with what programs posted.
+#[cfg(test)]
+fn modifiers_down(hid: CGEventFlags, combined: CGEventFlags) {
+    MODIFIER_STATES.with(|states| states.set((hid.0, combined.0)));
 }
 
 /// [`uptime_now`] in tests: what [`now_is`] set.
@@ -2228,6 +2266,7 @@ mod tests {
             post: post_through_tap,
             clock: event_time,
             now: test_now,
+            modifier_states: test_modifier_states,
         }
     }
 
@@ -2361,6 +2400,7 @@ mod tests {
             post: post_through_tap,
             clock: event_time,
             now: test_now,
+            modifier_states: test_modifier_states,
         };
         (ctx, rx, set)
     }
@@ -3288,6 +3328,7 @@ mod tests {
             post: post_through_tap,
             clock: event_time,
             now: test_now,
+            modifier_states: test_modifier_states,
         };
         (ctx, rx)
     }
@@ -3439,6 +3480,8 @@ mod tap_through_tests {
     struct Rig {
         ctx: CallbackCtx,
         reports: Arc<Mutex<Vec<TapEvent>>>,
+        /// What the manager hears.
+        heard: mpsc::Receiver<KeyEvent>,
     }
 
     impl Rig {
@@ -3462,7 +3505,7 @@ mod tap_through_tests {
             shared: TapShared<Option<HeldEvent>>,
         ) -> Self {
             posted();
-            let (tx, _rx) = mpsc::channel();
+            let (tx, heard) = mpsc::channel();
             let blocking: BlockingHotkeys = Arc::new(Mutex::new(
                 blocking.iter().map(|h| h.parse().unwrap()).collect(),
             ));
@@ -3494,8 +3537,18 @@ mod tap_through_tests {
                 post: record_post,
                 clock: raw_clock,
                 now: test_now,
+                modifier_states: test_modifier_states,
             };
-            Self { ctx, reports }
+            Self {
+                ctx,
+                reports,
+                heard,
+            }
+        }
+
+        /// What the manager heard since the last look.
+        fn heard(&self) -> Vec<KeyEvent> {
+            self.heard.try_iter().collect()
         }
 
         fn phases(&self) -> Vec<TapPhase> {
@@ -3540,6 +3593,21 @@ mod tap_through_tests {
             flags: CGEventFlags,
             at_ms: u64,
         ) -> bool {
+            self.send_seen(source_pid, event_type, keycode, autorepeat, flags, at_ms)
+                .0
+        }
+
+        /// [`Rig::send_from`], with the flags the event has once the tap
+        /// let it go on: what the application gets of an event that passes.
+        fn send_seen(
+            &self,
+            source_pid: i64,
+            event_type: CGEventType,
+            keycode: u16,
+            autorepeat: bool,
+            flags: CGEventFlags,
+            at_ms: u64,
+        ) -> (bool, CGEventFlags) {
             let event =
                 CGEvent::new_keyboard_event(None, keycode, event_type != CGEventType::KeyUp)
                     .expect("keyboard event");
@@ -3564,7 +3632,7 @@ mod tap_through_tests {
                     &self.ctx as *const CallbackCtx as *mut c_void,
                 )
             };
-            returned.is_null()
+            (returned.is_null(), CGEvent::flags(Some(&event)))
         }
 
         fn key(&self, keycode: u16, part: PressPart, at_ms: u64) -> bool {
@@ -5020,6 +5088,18 @@ mod tap_through_tests {
                 SluiceState::Closed { held: 0 },
                 "{modifier_as:?}: the person's ⌃⇧C was held as a key, not taken by its hotkey"
             );
+            // The manager hears ⌃⇧C, once, as the person pressed it.
+            let presses: Vec<Modifiers> = rig
+                .heard()
+                .iter()
+                .filter(|e| e.key == Some(Key::C) && e.is_key_down)
+                .map(|e| e.modifiers)
+                .collect();
+            assert_eq!(
+                presses,
+                vec![Modifiers::CTRL_LEFT | Modifiers::SHIFT_LEFT],
+                "{modifier_as:?}"
+            );
         }
     }
 
@@ -5116,6 +5196,202 @@ mod tap_through_tests {
                 (VK_SPACE, false),
                 (VK_C, true),
             ]
+        );
+    }
+
+    // The person holds ⌘ and the caller's paste presses its own (Enigo's,
+    // unmarked, the same keycode) and lets it go again: the person's ⌘
+    // stays down for the hotkeys, and the manager hears nothing of the
+    // caller's.
+    #[test]
+    fn the_callers_command_never_toggles_the_persons() {
+        let (rig, _shared) = held_back_rig("F18", &[]);
+        let cmd = CGEventFlags::MaskCommand;
+        rig.send(CGEventType::FlagsChanged, VK_COMMAND, false, cmd, 0);
+        assert_eq!(rig.heard().len(), 1, "the person's ⌘ down");
+        // Enigo's events carry the flags it holds itself.
+        for (flags, at) in [(cmd, 1), (CGEventFlags::empty(), 3)] {
+            rig.send_from(
+                this_process(),
+                CGEventType::FlagsChanged,
+                VK_COMMAND,
+                false,
+                flags,
+                at,
+            );
+            assert_eq!(
+                rig.ctx.state.lock().unwrap().current_modifiers,
+                Modifiers::CMD_LEFT,
+                "at {at}: the caller's ⌘ toggled the person's"
+            );
+        }
+        let heard: Vec<(Option<Modifiers>, bool)> = rig
+            .heard()
+            .iter()
+            .map(|e| (e.changed_modifier, e.is_key_down))
+            .collect();
+        assert_eq!(heard, vec![], "the manager heard the caller's ⌘");
+    }
+
+    // A key let go of while the caller's marked ⇧ is down (its ⇧↩ after the
+    // text) leaves no ⇧ of the caller's tracked, and the person's own ⇧
+    // pressed next is a press, not a release: a hotkey on a modifier alone
+    // hears it the right way up.
+    #[test]
+    fn the_callers_marked_shift_never_turns_the_persons_shift_upside_down() {
+        let (rig, _shared) = held_back_rig("F18", &[]);
+        let shift = CGEventFlags::MaskShift;
+        rig.key(VK_A, Down, 0);
+        send_marked(
+            &rig,
+            this_process(),
+            CGEventType::FlagsChanged,
+            VK_LEFT_SHIFT,
+            shift,
+        );
+        rig.send(CGEventType::KeyUp, VK_A, false, shift, 10);
+        assert_eq!(
+            rig.ctx.state.lock().unwrap().current_modifiers,
+            Modifiers::empty(),
+            "a key of the person's tracked the caller's ⇧"
+        );
+        send_marked(
+            &rig,
+            this_process(),
+            CGEventType::FlagsChanged,
+            VK_LEFT_SHIFT,
+            CGEventFlags::empty(),
+        );
+        rig.heard();
+        // The person presses ⇧.
+        rig.send(CGEventType::FlagsChanged, VK_LEFT_SHIFT, false, shift, 20);
+        assert_eq!(
+            rig.ctx.state.lock().unwrap().current_modifiers,
+            Modifiers::SHIFT_LEFT,
+            "the person's ⇧ went down and is tracked as up"
+        );
+        let heard: Vec<(Option<Modifiers>, bool)> = rig
+            .heard()
+            .iter()
+            .map(|e| (e.changed_modifier, e.is_key_down))
+            .collect();
+        assert_eq!(heard, vec![(Some(Modifiers::SHIFT_LEFT), true)]);
+    }
+
+    // A key of the person's typed while the caller's ⌘ is down tracks no
+    // ⌘: the tracked modifiers are the person's alone.
+    #[test]
+    fn a_key_of_the_persons_during_the_callers_paste_tracks_no_command() {
+        for modifier_as in BOTH_WAYS {
+            let (rig, _shared) = held_back_rig("F18", &[]);
+            let cmd = CGEventFlags::MaskCommand;
+            own_paste(&rig, modifier_as, 0, |at| {
+                rig.send(CGEventType::KeyDown, VK_A, false, cmd, at);
+                assert_eq!(
+                    rig.ctx.state.lock().unwrap().current_modifiers,
+                    Modifiers::empty(),
+                    "{modifier_as:?}: the person's key tracked the caller's ⌘"
+                );
+            });
+        }
+    }
+
+    // A key the person holds since before the sluice closed repeats while
+    // the caller's ⌘ is down: the repeat the sluice lets pass goes on
+    // without the caller's ⌘ (⌘⌫ deletes the line, ⌘← jumps).
+    #[test]
+    fn a_repeat_that_passes_during_the_callers_paste_goes_without_its_command() {
+        for modifier_as in BOTH_WAYS {
+            let (rig, shared) = held_back_rig("F18", &[]);
+            let cmd = CGEventFlags::MaskCommand;
+            shared
+                .state
+                .lock()
+                .unwrap()
+                .open(Release::Drop, Instant::now());
+            assert!(!rig.key(VK_A, Down, 0), "typed while open: it passes");
+            shared.state.lock().unwrap().close(Instant::now());
+            posted();
+            own_paste(&rig, modifier_as, 10, |at| {
+                let (stopped, flags) = rig.send_seen(0, CGEventType::KeyDown, VK_A, true, cmd, at);
+                let mut out: Vec<CGEventFlags> = posted_with_flags()
+                    .into_iter()
+                    .filter(|((code, ..), _)| *code == VK_A)
+                    .map(|(_, f)| f)
+                    .collect();
+                if !stopped {
+                    out.push(flags);
+                }
+                assert_eq!(
+                    out.iter().map(|f| person_modifiers(*f)).collect::<Vec<_>>(),
+                    vec![Vec::<CGEventFlags>::new()],
+                    "{modifier_as:?}: the repeat went on with the caller's ⌘"
+                );
+            });
+        }
+    }
+
+    // Escape while nothing is held and the caller's ⌘ is down goes on as
+    // Escape, not ⌘Escape.
+    #[test]
+    fn escape_with_nothing_held_during_the_callers_paste_goes_without_its_command() {
+        for modifier_as in BOTH_WAYS {
+            let (rig, _shared) = held_back_rig("F18", &[]);
+            let cmd = CGEventFlags::MaskCommand;
+            own_paste(&rig, modifier_as, 0, |at| {
+                let (stopped, flags) =
+                    rig.send_seen(0, CGEventType::KeyDown, VK_ESCAPE, false, cmd, at);
+                let mut out: Vec<CGEventFlags> = posted_with_flags()
+                    .into_iter()
+                    .filter(|((code, ..), _)| *code == VK_ESCAPE)
+                    .map(|(_, f)| f)
+                    .collect();
+                if !stopped {
+                    out.push(flags);
+                }
+                assert_eq!(
+                    out.iter().map(|f| person_modifiers(*f)).collect::<Vec<_>>(),
+                    vec![Vec::<CGEventFlags>::new()],
+                    "{modifier_as:?}: Escape went on with the caller's ⌘"
+                );
+            });
+        }
+    }
+
+    // The tap comes back after it was off while the caller's ⌘ was down
+    // and the person's wasn't (the hardware has none, the system has the
+    // caller's): through the callback, the caller's ⌘ is still the
+    // caller's, so a key typed then goes out without it, and the tracked
+    // modifiers stay the person's.
+    #[test]
+    fn a_tap_that_comes_back_during_the_callers_paste_reads_whose_command_is_down() {
+        let (rig, shared) = held_back_rig("F18", &[]);
+        let cmd = CGEventFlags::MaskCommand;
+        rig.send_from(
+            this_process(),
+            CGEventType::FlagsChanged,
+            VK_COMMAND,
+            false,
+            cmd,
+            0,
+        );
+        modifiers_down(CGEventFlags::empty(), cmd);
+        rig.send(CGEventType::TapDisabledByTimeout, 0, false, cmd, 5);
+        assert_eq!(
+            rig.ctx.state.lock().unwrap().current_modifiers,
+            Modifiers::empty(),
+            "the caller's ⌘ was tracked as the person's"
+        );
+        // The tap's coming back let out what the sluice held and opened it;
+        // it holds again (the next dictation).
+        shared.state.lock().unwrap().close(Instant::now());
+        assert!(rig.send(CGEventType::KeyDown, VK_A, false, cmd, 10));
+        assert!(rig.send(CGEventType::KeyUp, VK_A, false, cmd, 11));
+        let out = let_out(&rig, &shared);
+        assert_eq!(
+            flags_of(&out, VK_A),
+            vec![Vec::<CGEventFlags>::new(), Vec::new()],
+            "{out:?}"
         );
     }
 }
