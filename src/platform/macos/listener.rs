@@ -461,6 +461,9 @@ struct CallbackCtx {
     tap_through: Option<MacTap>,
     /// The sluice, when the listener has one.
     sluice: Option<MacSluice>,
+    /// The modifiers down because this process pressed them (the caller's
+    /// paste), which a key the sluice holds never takes along.
+    own_modifiers: RefCell<OwnModifiers>,
     /// Sends an event on to the applications; `CGEventTapPostEvent`, or a
     /// recorder in tests.
     post: fn(CGEventTapProxy, &CGEvent),
@@ -645,6 +648,125 @@ unsafe impl Send for HeldEvent {}
 impl HeldEvent {
     fn copy(event: &CGEvent) -> Option<Self> {
         CGEvent::new_copy(Some(event)).map(HeldEvent)
+    }
+}
+
+/// The modifier groups down because this process pressed them, and the
+/// modifier keys the person holds, so that a key typed while the caller's
+/// paste holds ⌘ (Enigo's ⌘V) goes out of the sluice as typed: the
+/// hardware's event carries every modifier the system has down, the
+/// caller's among them, and a copy let out later as it was would be ⌘ and
+/// the key (⌘A selects everything, and the next key replaces the text).
+#[derive(Debug, Default)]
+struct OwnModifiers {
+    /// The groups (`MaskCommand`, …) this process pressed and didn't let
+    /// go of, as their bits.
+    own: u64,
+    /// The modifier keys down on the hardware, by keycode.
+    person: HashSet<u16>,
+}
+
+/// The modifier groups with their keycodes and their device-dependent bits
+/// (IOKit's `NX_DEVICE…KEYMASK`, left and right).
+const MODIFIER_GROUPS: [(CGEventFlags, [u16; 2], u64); 4] = [
+    (CGEventFlags::MaskCommand, [0x37, 0x36], 0x08 | 0x10),
+    (CGEventFlags::MaskShift, [0x38, 0x3C], 0x02 | 0x04),
+    (CGEventFlags::MaskControl, [0x3B, 0x3E], 0x01 | 0x2000),
+    (CGEventFlags::MaskAlternate, [0x3A, 0x3D], 0x20 | 0x40),
+];
+
+impl OwnModifiers {
+    /// A key event the tap sees, before it is judged: `by_us` when this
+    /// process posted it, `marked` when it carries [`REPLAY_MARKER`]: the
+    /// tap's copy of an event it saw already, or the caller's own keys
+    /// after its text (DanyWhere's "then a key press"), which carry that
+    /// marker to pass.
+    fn note(
+        &mut self,
+        event_type: CGEventType,
+        keycode: u16,
+        flags: CGEventFlags,
+        by_us: bool,
+        marked: bool,
+    ) {
+        if !by_us {
+            if marked {
+                // A copy of what was noted when it came.
+                return;
+            }
+            // The system's flags: a group it has up is nobody's. (The
+            // caller's own events carry the flags it set, not the system's.)
+            for (group, codes, _) in MODIFIER_GROUPS {
+                if !flags.contains(group) {
+                    self.own &= !group.0;
+                    self.person.retain(|code| !codes.contains(code));
+                }
+            }
+        }
+        let Some((group, codes, _)) = MODIFIER_GROUPS
+            .into_iter()
+            .find(|(_, codes, _)| codes.contains(&keycode))
+        else {
+            return;
+        };
+        if by_us {
+            if marked && codes.iter().any(|c| self.person.contains(c)) {
+                // The tap's copy of the person's own modifier, or the
+                // caller's while the person holds it too: the person's.
+                return;
+            }
+            let down = match event_type {
+                CGEventType::KeyDown => true,
+                CGEventType::KeyUp => false,
+                _ => flags.contains(group),
+            };
+            if down {
+                self.own |= group.0;
+            } else {
+                self.own &= !group.0;
+            }
+        } else if event_type == CGEventType::FlagsChanged {
+            // The flags speak of the system, the caller's keys included: a
+            // hardware key's change is its own press or release.
+            if !self.person.remove(&keycode) {
+                self.person.insert(keycode);
+            }
+        }
+    }
+
+    /// The groups the caller holds and the person doesn't.
+    fn only_ours(&self) -> Vec<(CGEventFlags, u64)> {
+        MODIFIER_GROUPS
+            .into_iter()
+            .filter(|(group, codes, _)| {
+                self.own & group.0 != 0 && !codes.iter().any(|c| self.person.contains(c))
+            })
+            .map(|(group, _, device)| (group, device))
+            .collect()
+    }
+
+    /// `flags` without the modifiers only this process holds.
+    fn persons_flags(&self, flags: CGEventFlags) -> CGEventFlags {
+        self.only_ours()
+            .into_iter()
+            .fold(flags, |flags, (group, device)| {
+                CGEventFlags(flags.0 & !(group.0 | device))
+            })
+    }
+
+    /// `modifiers` without those only this process holds.
+    fn persons_modifiers(&self, modifiers: Modifiers) -> Modifiers {
+        self.only_ours()
+            .into_iter()
+            .fold(modifiers, |modifiers, (group, _)| {
+                modifiers
+                    - match group {
+                        g if g == CGEventFlags::MaskCommand => Modifiers::CMD,
+                        g if g == CGEventFlags::MaskShift => Modifiers::SHIFT,
+                        g if g == CGEventFlags::MaskControl => Modifiers::CTRL,
+                        _ => Modifiers::OPT,
+                    }
+            })
     }
 }
 
@@ -1029,9 +1151,21 @@ impl CallbackCtx {
             return (false, false);
         };
         // The caller's own paste and keys pass, unless it asks otherwise.
-        if !s.config().hold_own_events && posted_by_this_process(event) {
+        let by_us = posted_by_this_process(event);
+        if !s.config().hold_own_events && by_us {
             return (false, false);
         }
+        // A key typed while the caller's paste holds its modifier is the
+        // person's key as typed.
+        let (modifiers, flags) = if by_us {
+            (modifiers, CGEvent::flags(Some(event)))
+        } else {
+            let own = self.own_modifiers.borrow();
+            (
+                own.persons_modifiers(modifiers),
+                own.persons_flags(CGEvent::flags(Some(event))),
+            )
+        };
         let kind = if key == Some(Key::Escape) {
             KeyKind::Release
         } else if part == PressPart::Down && sl.is_switch(modifiers, key) {
@@ -1042,7 +1176,7 @@ impl CallbackCtx {
             KeyKind::Plain
         };
         let out = s.on_key(u32::from(keycode), part, kind, Instant::now(), || {
-            HeldEvent::copy(event)
+            HeldEvent::copy(event).inspect(|held| CGEvent::set_flags(Some(&held.0), flags))
         });
         drop(s);
         sl.wake.notify_all();
@@ -1169,6 +1303,22 @@ unsafe extern "C-unwind" fn event_tap_callback(
     // What the sluice let out from outside the callback: never judged
     // again; the last of a replay ends its draining.
     let user_data = CGEvent::integer_value_field(Some(cg_event), CGEventField::EventSourceUserData);
+    // Whose modifiers are down, before anything returns: the caller's own
+    // keys carry the replay marker too.
+    if matches!(
+        event_type,
+        CGEventType::KeyDown | CGEventType::KeyUp | CGEventType::FlagsChanged
+    ) {
+        let keycode =
+            CGEvent::integer_value_field(Some(cg_event), CGEventField::KeyboardEventKeycode) as u16;
+        ctx.own_modifiers.borrow_mut().note(
+            event_type,
+            keycode,
+            flags,
+            posted_by_this_process(cg_event),
+            user_data == REPLAY_MARKER,
+        );
+    }
     if user_data >> 32 == SLUICE_TAG {
         if let Some(sl) = &ctx.sluice {
             let rest = sl
@@ -1627,6 +1777,7 @@ fn run_event_tap(
         key_is_up: hid_key_is_up,
         tap_through,
         sluice,
+        own_modifiers: RefCell::new(OwnModifiers::default()),
         post: post_through_tap,
         clock: event_time,
         now: uptime_now,
@@ -1895,6 +2046,7 @@ mod tests {
             key_is_up: test_key_is_up,
             tap_through: None,
             sluice: None,
+            own_modifiers: RefCell::new(OwnModifiers::default()),
             post: post_through_tap,
             clock: event_time,
             now: test_now,
@@ -2027,6 +2179,7 @@ mod tests {
             key_is_up: test_key_is_up,
             tap_through: None,
             sluice: None,
+            own_modifiers: RefCell::new(OwnModifiers::default()),
             post: post_through_tap,
             clock: event_time,
             now: test_now,
@@ -2953,6 +3106,7 @@ mod tests {
             key_is_up: test_key_is_up,
             tap_through: None,
             sluice: None,
+            own_modifiers: RefCell::new(OwnModifiers::default()),
             post: post_through_tap,
             clock: event_time,
             now: test_now,
@@ -3158,6 +3312,7 @@ mod tap_through_tests {
                     report,
                 }),
                 sluice: None,
+                own_modifiers: RefCell::new(OwnModifiers::default()),
                 post: record_post,
                 clock: raw_clock,
                 now: test_now,

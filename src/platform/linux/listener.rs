@@ -155,6 +155,10 @@ struct LinuxState {
     /// A number per keyboard, for the sluice's keys: a key is its keyboard's
     /// number and its code, so two keyboards' presses of one key stay apart.
     device_ids: HashMap<PathBuf, u32>,
+    /// The keyboards whose keys are the caller's own (its typing tool's,
+    /// [`LinuxSluice::is_own_source`]): their modifiers (the Ctrl of its
+    /// paste) are never a held key's.
+    own_devices: HashSet<PathBuf>,
 }
 
 /// The listener's part of tap-through hotkeys. A held-back event is kept as
@@ -319,6 +323,7 @@ pub(crate) fn spawn(
         sluice,
         forwarded: HashMap::new(),
         device_ids: HashMap::new(),
+        own_devices: HashSet::new(),
     };
     // Adopt modifiers physically held right now (e.g. the listener was
     // started from a hotkey press) so they ride along on the next event.
@@ -899,6 +904,7 @@ fn flush_held(sluice: &LinuxSluice, now: Instant) -> Vec<Replay<HeldKey>> {
 /// keyboard sends of that key is its own.
 fn forget_device(state: &mut LinuxState, path: &Path) {
     state.forwarded.remove(path);
+    state.own_devices.remove(path);
     let (Some(sluice), Some(&id)) = (&state.sluice, state.device_ids.get(path)) else {
         return;
     };
@@ -1180,9 +1186,27 @@ fn sluice_step(
         .or_insert(next_id);
     let key_id = (device_id << 16) | u32::from(code.0);
     let mut s = lock(&sluice.shared.state);
-    if !s.config().hold_own_events && sluice.is_own_source(device.name) {
-        return step;
+    if sluice.is_own_source(device.name) {
+        state.own_devices.insert(device.path.to_path_buf());
+        if !s.config().hold_own_events {
+            return step;
+        }
     }
+    // The modifiers the person's keyboards hold, and those only the
+    // caller's own hold (its paste's Ctrl, which the desktop has down too):
+    // a key typed in that moment is the person's key as typed.
+    let seen = state
+        .forwarded
+        .iter()
+        .filter(|(path, _)| !state.own_devices.contains(*path))
+        .fold(Modifiers::empty(), |all, (_, m)| all | *m);
+    let only_own = state
+        .forwarded
+        .iter()
+        .filter(|(path, _)| state.own_devices.contains(*path))
+        .fold(Modifiers::empty(), |all, (_, m)| all | *m)
+        - seen;
+    let modifiers = modifiers - only_own;
     if modifier.is_some() {
         // Never held. Only a closed sluice lets out ahead of it: one that
         // drains holds what comes, and a modifier mustn't wait.
@@ -1234,10 +1258,6 @@ fn sluice_step(
             GateVerdict::LetOutFirst => {}
         }
     }
-    let seen = state
-        .forwarded
-        .values()
-        .fold(Modifiers::empty(), |all, m| all | *m);
     let out = s.on_key(key_id, part, kind, now, || HeldKey {
         device: device.path.to_path_buf(),
         code: code.0,
@@ -1610,6 +1630,7 @@ mod tests {
             sluice: None,
             forwarded: HashMap::new(),
             device_ids: HashMap::new(),
+            own_devices: HashSet::new(),
         };
         (state, rx, blocking)
     }
