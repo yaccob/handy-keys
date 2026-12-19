@@ -526,6 +526,24 @@ impl HotkeyManager {
         Ok(())
     }
 
+    /// How many held key events the sluice dropped since the last call,
+    /// since they could no longer go where they were typed (Windows: another
+    /// window in front, a password field found since, too long a wait for a
+    /// window a replay reaches). Never which keys. 0 on macOS and Linux.
+    pub fn take_sluice_dropped(&self) -> Result<usize> {
+        Ok(self.sluice()?.take_dropped())
+    }
+
+    /// Windows: the `dwExtraInfo` the caller's own injected events carry
+    /// (its paste through Enigo, `Settings::windows_dw_extra_info`): they
+    /// pass a closed sluice and their modifiers are the caller's. Until it is
+    /// set, Enigo's default mark (100) counts as the caller's. Ignored on
+    /// macOS and Linux.
+    pub fn set_sluice_own_mark(&self, mark: usize) -> Result<()> {
+        self.sluice()?.set_own_mark(mark);
+        Ok(())
+    }
+
     pub fn set_sluice_trigger(&self, id: HotkeyId, on: bool) -> Result<()> {
         let hotkey = self.get_hotkey(id).ok_or(Error::HotkeyNotFound(id))?;
         self.sluice()?.set_trigger(hotkey, on);

@@ -576,13 +576,27 @@ fn a_click_sends_what_is_held_first() {
 
 #[test]
 fn the_marks_of_what_goes_out_are_told_apart() {
+    let own = win_sluice::self_mark();
     assert_eq!(win_sluice::seq_of(win_sluice::extra_of(7)), Some(7));
-    assert_eq!(win_sluice::extra_of(0), SELF_EXTRA_INFO);
-    assert_eq!(win_sluice::seq_of(SELF_EXTRA_INFO), None);
-    assert_eq!(win_sluice::seq_of(REPLAY_EXTRA_INFO), None);
-    assert_ne!(SELF_EXTRA_INFO, REPLAY_EXTRA_INFO);
-    assert_eq!(win_sluice::seq_of(MENU_MASK_EXTRA_INFO), None);
-    assert_eq!(win_sluice::seq_of(0), None);
+    assert_eq!(
+        win_sluice::seq_of(win_sluice::extra_of(u32::MAX)),
+        Some(u32::MAX)
+    );
+    assert_eq!(win_sluice::extra_of(0), own, "a number of 0 ends nothing");
+    for mark in [own, REPLAY_EXTRA_INFO, MENU_MASK_EXTRA_INFO, 0, 100] {
+        assert_eq!(win_sluice::seq_of(mark), None, "{mark:#x} is no replay");
+    }
+    let marks = [
+        own,
+        REPLAY_EXTRA_INFO,
+        MENU_MASK_EXTRA_INFO,
+        win_sluice::ENIGO_MARK,
+    ];
+    for (i, a) in marks.iter().enumerate() {
+        for b in &marks[i + 1..] {
+            assert_ne!(a, b, "two marks told apart");
+        }
+    }
 }
 
 // --- Review #340: red tests for the findings ---
@@ -635,7 +649,9 @@ fn review_the_hook_never_waits_for_a_lock_the_sluice_holds_while_it_sends() {
         extended: false,
         is_key_down: true,
         mods: None,
-        window: None,
+        window: front(),
+        secrets: 0,
+        waited: None,
     };
     {
         let mut s = sluice.lock().unwrap();
@@ -886,6 +902,8 @@ fn review_a_unicode_packet_goes_out_as_its_character() {
         is_key_down: true,
         mods: None,
         window: None,
+        secrets: 0,
+        waited: None,
     };
     let inputs = win_sluice::key_inputs(&[(packet, REPLAY_EXTRA_INFO)]);
     // SAFETY: a keyboard input.
@@ -1130,6 +1148,8 @@ fn typed(vk: u16, down: bool, mods: Option<u8>) -> (HeldKey, usize) {
             is_key_down: down,
             mods,
             window: None,
+            secrets: 0,
+            waited: None,
         },
         0,
     )
@@ -1206,6 +1226,8 @@ fn altgrs_phantom_ctrl_is_no_modifier_of_its_own() {
         is_key_down: true,
         mods: None,
         window: None,
+        secrets: 0,
+        waited: None,
     };
     let batch = vec![
         (phantom, 0),
@@ -1222,10 +1244,18 @@ fn altgrs_phantom_ctrl_is_no_modifier_of_its_own() {
 #[test]
 fn modifiers_the_sluice_sends_itself_never_carry_a_mark_that_holds_them() {
     let out = win_sluice::with_modifiers(vec![typed(VK_A, true, Some(bit(VK_SHIFT_L)))], 0);
-    assert!(out
-        .iter()
-        .filter(|(k, _)| k.vk == VK_SHIFT_L)
-        .all(|(_, extra)| *extra == SELF_EXTRA_INFO));
+    let own = win_sluice::self_mark();
+    assert_eq!(
+        out.iter()
+            .map(|(k, extra)| (k.vk, k.is_key_down, *extra))
+            .collect::<Vec<_>>(),
+        vec![
+            (VK_SHIFT_L, true, own),
+            (VK_A, true, 0),
+            (VK_SHIFT_L, false, own)
+        ],
+        "the Shift pressed around 'A' carries the listener's own mark, the key its own"
+    );
 }
 
 // --- Third reading (#358): red tests ---
@@ -1351,8 +1381,9 @@ fn reading3_a_dead_key_and_its_letter_stay_together_around_a_focus_event() {
 
 /// Finding 2: the look after the focus event finds a password field. What
 /// was typed since the focus event was typed into it and goes there now, in
-/// order, before the next key; what was held before it keeps waiting and
-/// never goes into the password field ahead of the text.
+/// order, before the next key; what was held before it never goes into
+/// the password field, neither ahead of the text nor after it (fourth
+/// reading, finding 1).
 #[test]
 fn reading3_keys_typed_into_a_password_field_after_a_focus_event_go_there_alone() {
     let sluice = rig(&[]);
@@ -1361,7 +1392,7 @@ fn reading3_keys_typed_into_a_password_field_after_a_focus_event_go_there_alone(
     focus_event(FRONT);
     assert!(tap(VK_E), "e waits for the look");
     // The look: a password field.
-    sluice.shared.gate.shut();
+    sluice.shared.gate.secret_field();
     assert!(
         down(VK_Q),
         "Q follows them into the password field as a copy"
@@ -1372,7 +1403,10 @@ fn reading3_keys_typed_into_a_password_field_after_a_focus_event_go_there_alone(
         vec![(VK_E, true), (VK_E, false), (VK_Q, true)],
         "e first, alone, then Q; nothing held before the focus event"
     );
-    assert_eq!(keys(&open_all(&sluice)), vec![(VK_A, true), (VK_A, false)]);
+    assert!(
+        open_all(&sluice).is_empty(),
+        "'a' was typed for another field than the password field in front"
+    );
 }
 
 /// Finding 3: DanyWhere's own key after the text (Shift+Enter, sent with
@@ -1498,4 +1532,342 @@ fn reading3_altgr_held_across_a_replay_is_no_ctrl() {
         !mods.contains(Modifiers::CTRL_LEFT),
         "AltGr reads as Ctrl+Alt after the replay: {mods:?}"
     );
+}
+
+// --- Fourth reading (#367): red tests ---
+
+/// A key the person typed in [`FRONT`], as the hook holds it.
+fn typed_in_front(vk: u16, down: bool) -> HeldKey {
+    HeldKey {
+        vk,
+        scan: 0,
+        extended: false,
+        is_key_down: down,
+        mods: Some(0),
+        window: Some(FRONT),
+        secrets: 0,
+        waited: None,
+    }
+}
+
+/// The outbox's clock moves on by `by`.
+fn ahead(by: Duration) {
+    fakes::AHEAD.with(|a| a.set(a.get() + by));
+}
+
+/// Finding 1: the application moved the focus into a password field of
+/// the same window, and the look found it: what was held before was typed
+/// for another field and never goes out, not into the password field at
+/// the end either; only what was typed into it goes there.
+#[test]
+fn reading4_what_was_held_before_a_password_field_was_found_never_goes_out() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    focus_event(FRONT);
+    assert!(tap(VK_E), "e waits for the look");
+    sluice.shared.gate.secret_field();
+    assert!(down(VK_Q), "Q follows e into the password field");
+    assert!(!up(VK_Q));
+    assert_eq!(
+        keys(&take_sent()),
+        vec![(VK_E, true), (VK_E, false), (VK_Q, true)]
+    );
+    let out = open_all(&sluice);
+    assert!(
+        out.is_empty(),
+        "typed into the password field: {:?}",
+        keys(&out)
+    );
+}
+
+/// Finding 1: a look found a password field while a key was held, and a
+/// later look an ordinary field again: the key held before the password
+/// field doesn't go out; what was held after the later look does.
+#[test]
+fn reading4_a_password_field_found_in_between_drops_what_was_held_before_it() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    sluice.shared.gate.secret_field();
+    open_gate(&sluice);
+    assert!(tap(VK_E), "held after the next look");
+    assert_eq!(keys(&open_all(&sluice)), vec![(VK_E, true), (VK_E, false)]);
+}
+
+/// Finding 1: no password field found: what was held goes out at the end,
+/// all of it, in order.
+#[test]
+fn reading4_without_a_password_field_everything_held_goes_out() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    focus_event(FRONT);
+    assert!(tap(VK_E), "e waits for the look");
+    open_gate(&sluice);
+    assert_eq!(
+        keys(&open_all(&sluice)),
+        vec![(VK_A, true), (VK_A, false), (VK_E, true), (VK_E, false)]
+    );
+}
+
+/// Finding 3: focus events that keep coming (Chromium sends many) keep a
+/// key waiting no longer than `PENDING_FOR` from the first of them; then
+/// the last look decides (here none answered: e goes out alone).
+#[test]
+fn reading4_focus_events_in_a_row_keep_a_key_no_longer_than_pending_for() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    focus_event(FRONT);
+    assert!(tap(VK_E), "e waits for the look");
+    let step = crate::sluice::PENDING_FOR / 2 + Duration::from_millis(60);
+    std::thread::sleep(step);
+    focus_event(FRONT);
+    std::thread::sleep(step);
+    assert!(down(VK_Q), "Q follows e");
+    assert_eq!(
+        keys(&take_sent()),
+        vec![(VK_E, true), (VK_E, false), (VK_Q, true)],
+        "the second focus event made e wait longer"
+    );
+}
+
+/// Finding 4: after the focus moved, a look opened the gate and it ran out
+/// before the next key (`LetOutFirst`): what was held before the focus
+/// event goes out first, then what was typed after it, then the key.
+#[test]
+fn reading4_a_gate_run_out_after_a_focus_event_keeps_the_order_typed() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    focus_event(FRONT);
+    assert!(tap(VK_E), "e waits for the look");
+    sluice.shared.gate.allow_until(FRONT, Instant::now());
+    assert!(down(VK_Q));
+    assert_eq!(
+        keys(&take_sent()),
+        vec![
+            (VK_A, true),
+            (VK_A, false),
+            (VK_E, true),
+            (VK_E, false),
+            (VK_Q, true)
+        ]
+    );
+}
+
+/// Finding 5: a press dropped in one batch (another window in front) and
+/// its release in the next: the release doesn't go out alone, or a
+/// modifier's release would change what the system has down.
+#[test]
+fn reading4_the_release_of_a_press_dropped_before_never_goes_out_alone() {
+    let sluice = rig(&[]);
+    let own = win_sluice::self_mark();
+    let shift = HeldKey {
+        vk: VK_SHIFT_L,
+        ..typed_in_front(VK_SHIFT_L, true)
+    };
+    FRONT_NOW.with(|f| f.set(FRONT + 1));
+    sluice.let_out(vec![(shift, own)]);
+    sluice.let_out(vec![(up_of(&shift), own)]);
+    assert!(
+        sent().is_empty(),
+        "an orphaned release went out: {:?}",
+        sent()
+    );
+    // A fresh press of the same key afterwards goes out as typed.
+    FRONT_NOW.with(|f| f.set(FRONT));
+    let a = typed_in_front(VK_A, true);
+    sluice.let_out(vec![(a, own), (up_of(&a), own)]);
+    assert_eq!(sent(), vec![(VK_A, true), (VK_A, false)]);
+}
+
+/// Finding 6: a press whose window isn't known never goes into the window
+/// known to be in front now, and neither does its release.
+#[test]
+fn reading4_a_press_of_no_known_window_goes_into_none() {
+    let sluice = rig(&[]);
+    let own = win_sluice::self_mark();
+    let a = HeldKey {
+        window: None,
+        ..typed_in_front(VK_A, true)
+    };
+    sluice.let_out(vec![(a, own), (up_of(&a), own)]);
+    assert!(sent().is_empty(), "{:?}", sent());
+}
+
+/// Finding 7: keys let out while an earlier batch already waited for a
+/// window a replay reaches count their own wait, not the earlier batch's.
+#[test]
+fn reading4_keys_let_out_later_never_take_the_age_of_those_before_them() {
+    let sluice = rig(&[]);
+    let own = win_sluice::self_mark();
+    let a = typed_in_front(VK_A, true);
+    let e = typed_in_front(VK_E, true);
+    REACHES.with(|r| r.set(false));
+    sluice.let_out(vec![(a, own), (up_of(&a), own)]);
+    ahead(win_sluice::OUTBOX_KEEP - Duration::from_secs(10));
+    sluice.let_out(vec![(e, own), (up_of(&e), own)]);
+    ahead(Duration::from_secs(11));
+    REACHES.with(|r| r.set(true));
+    sluice.let_out(Vec::new());
+    assert_eq!(
+        sent(),
+        vec![(VK_E, true), (VK_E, false)],
+        "'a' waited too long, 'e' didn't"
+    );
+}
+
+/// Finding 7: a batch that waited too long is dropped; one let out after
+/// the outbox was empty again begins its own wait.
+#[test]
+fn reading4_a_batch_after_an_empty_outbox_begins_its_own_wait() {
+    let sluice = rig(&[]);
+    let own = win_sluice::self_mark();
+    let a = typed_in_front(VK_A, true);
+    let e = typed_in_front(VK_E, true);
+    REACHES.with(|r| r.set(false));
+    sluice.let_out(vec![(a, own), (up_of(&a), own)]);
+    ahead(win_sluice::OUTBOX_KEEP + Duration::from_secs(1));
+    REACHES.with(|r| r.set(true));
+    sluice.let_out(Vec::new());
+    assert!(sent().is_empty(), "{:?}", sent());
+    ahead(Duration::from_secs(60));
+    REACHES.with(|r| r.set(false));
+    sluice.let_out(vec![(e, own), (up_of(&e), own)]);
+    ahead(Duration::from_secs(1));
+    REACHES.with(|r| r.set(true));
+    sluice.let_out(Vec::new());
+    assert_eq!(sent(), vec![(VK_E, true), (VK_E, false)]);
+}
+
+/// Finding 8: the caller learns how many key events were dropped, so it
+/// can say so; never which.
+#[test]
+fn reading4_the_caller_learns_how_many_key_events_were_dropped() {
+    let sluice = rig(&[]);
+    let control = WinSluiceControl(Arc::clone(&sluice));
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    REACHES.with(|r| r.set(false));
+    assert!(open_all(&sluice).is_empty());
+    FRONT_NOW.with(|f| f.set(FRONT + 1));
+    REACHES.with(|r| r.set(true));
+    sluice.let_out(Vec::new());
+    assert!(sent().is_empty());
+    assert_eq!(control.take_dropped(), 2, "a's press and release");
+    assert_eq!(control.take_dropped(), 0, "told once");
+}
+
+/// The mark the caller's paste carries in these tests.
+const CALLERS_MARK: usize = 0x5EED_0001;
+
+/// Finding 9: once the caller names its own mark, another program's event
+/// with Enigo's default mark is that program's: its Ctrl is no Ctrl of the
+/// caller's paste for which what is held would wait.
+#[test]
+fn reading4_enigos_default_mark_is_not_the_callers_once_it_names_its_own() {
+    let sluice = rig(&[]);
+    WinSluiceControl(Arc::clone(&sluice)).set_own_mark(CALLERS_MARK);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    assert!(!event(
+        VK_CTRL_L,
+        0,
+        true,
+        LLKHF_INJECTED.0,
+        win_sluice::ENIGO_MARK
+    ));
+    let out = keys(&open_all(&sluice));
+    assert!(
+        out.contains(&(VK_A, true)),
+        "what is held waited for another program's Ctrl as for the caller's: {out:?}"
+    );
+}
+
+/// Finding 9: the caller's own mark is its own: nothing held goes out
+/// while its paste's Ctrl is down, and its paste passes the sluice.
+#[test]
+fn reading4_the_callers_own_mark_is_its_own() {
+    let sluice = rig(&[]);
+    WinSluiceControl(Arc::clone(&sluice)).set_own_mark(CALLERS_MARK);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    assert!(!event(VK_CTRL_L, 0, true, LLKHF_INJECTED.0, CALLERS_MARK));
+    assert!(!event(VK_V, 0, true, LLKHF_INJECTED.0, CALLERS_MARK));
+    assert!(!event(VK_V, 0, false, LLKHF_INJECTED.0, CALLERS_MARK));
+    assert!(open_all(&sluice).is_empty(), "'a' would go out as Ctrl+A");
+    assert!(!event(VK_CTRL_L, 0, false, LLKHF_INJECTED.0, CALLERS_MARK));
+    sluice.let_out(Vec::new());
+    assert_eq!(sent(), vec![(VK_A, true), (VK_A, false)]);
+}
+
+/// Finding 9: the listener's own mark isn't a fixed number another
+/// program could put on its events to pass the sluice.
+#[test]
+fn reading4_the_listeners_own_mark_is_its_processs_own() {
+    let mark = win_sluice::self_mark();
+    assert_ne!(mark, 0x484B_5346, "a fixed mark, known to anyone");
+    assert_eq!(mark, win_sluice::self_mark(), "one mark for the whole run");
+    assert_eq!(win_sluice::seq_of(mark), None);
+    for other in [
+        0,
+        win_sluice::ENIGO_MARK,
+        REPLAY_EXTRA_INFO,
+        MENU_MASK_EXTRA_INFO,
+    ] {
+        assert_ne!(mark, other);
+    }
+}
+
+/// Finding 10: a Ctrl another program injects and holds (an assistive
+/// program, a remote control) is down for the system; lifted around a key
+/// typed without it, it is down again afterwards.
+#[test]
+fn reading4_a_ctrl_another_program_holds_is_down_again_after_a_held_key() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    assert!(
+        !event(VK_CTRL_L, 0, true, LLKHF_INJECTED.0, 0),
+        "another program's Ctrl passes"
+    );
+    assert_eq!(
+        keys(&open_all(&sluice)),
+        vec![
+            (VK_CTRL_L, false),
+            (VK_A, true),
+            (VK_CTRL_L, true),
+            (VK_A, false)
+        ]
+    );
+}
+
+/// Findings 1 and 4: where everything a replay let out was dropped, none
+/// of it comes back through the hook; the draining ends at once, so a key
+/// typed then isn't kept waiting for the drain's timeout.
+#[test]
+fn reading4_a_replay_dropped_whole_ends_its_draining() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    FRONT_NOW.with(|f| f.set(FRONT + 1));
+    assert!(open_all(&sluice).is_empty());
+    assert_eq!(state(&sluice), SluiceState::Open);
+}
+
+/// Finding 1: a key held down while a look finds a password field: its
+/// repeats and its release, which come after that, belong to its press
+/// and are dropped with it, never one of them alone.
+#[test]
+fn reading4_a_press_held_across_a_password_field_found_is_dropped_whole() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(down(VK_A), "held");
+    sluice.shared.gate.secret_field();
+    assert!(down(VK_A), "its repeat is held with it");
+    assert!(up(VK_A), "and its release");
+    let out = open_all(&sluice);
+    assert!(out.is_empty(), "{:?}", keys(&out));
 }

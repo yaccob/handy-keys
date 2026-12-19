@@ -74,6 +74,12 @@ pub(crate) struct HeldKey {
     /// one a press of it goes into later; `None` for an event of the
     /// listener's own making.
     pub window: Option<isize>,
+    /// The sluice's: how many password fields the caller's looks had found
+    /// when this key was typed ([`crate::sluice::SluiceGate::secrets`]).
+    pub secrets: u64,
+    /// The sluice's: since when it waits in the outbox for a window a
+    /// replay reaches; `None` while it never had to.
+    pub waited: Option<Instant>,
 }
 
 /// The hook's part of tap-through hotkeys.
@@ -618,6 +624,8 @@ pub(super) mod fakes {
         pub(crate) static ASYNC_DOWN: RefCell<HashSet<u16>> = RefCell::new(HashSet::new());
         pub(crate) static HEARING: Cell<Option<Hearing>> = const { Cell::new(None) };
         pub(crate) static OUR_WINDOWS: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
+        /// How far the outbox's clock runs ahead of the real one.
+        pub(crate) static AHEAD: Cell<std::time::Duration> = const { Cell::new(std::time::Duration::ZERO) };
     }
 
     /// Back to a keyboard with nothing down, a hook that hears and no
@@ -626,6 +634,7 @@ pub(super) mod fakes {
         ASYNC_DOWN.with(|d| d.borrow_mut().clear());
         HEARING.with(|h| h.set(None));
         OUR_WINDOWS.with(|w| w.borrow_mut().clear());
+        AHEAD.with(|a| a.set(std::time::Duration::ZERO));
     }
 }
 
@@ -1365,6 +1374,8 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 is_key_down,
                 mods: None,
                 window: None,
+                secrets: 0,
+                waited: None,
             };
 
             // On AltGr layouts Windows synthesizes a Left Ctrl press/release
@@ -2887,6 +2898,8 @@ mod tap_through_tests {
                 is_key_down: true,
                 mods: None,
                 window: None,
+                secrets: 0,
+                waited: None,
             },
             HeldKey {
                 vk: 0x20,
@@ -2895,6 +2908,8 @@ mod tap_through_tests {
                 is_key_down: true,
                 mods: None,
                 window: None,
+                secrets: 0,
+                waited: None,
             },
             HeldKey {
                 vk: 0x2E,
@@ -2903,6 +2918,8 @@ mod tap_through_tests {
                 is_key_down: false,
                 mods: None,
                 window: None,
+                secrets: 0,
+                waited: None,
             },
         ];
         let inputs = replay_inputs(&keys);
@@ -2911,7 +2928,7 @@ mod tap_through_tests {
             let ki = unsafe { input.Anonymous.ki };
             assert_eq!(ki.wVk, VIRTUAL_KEY(key.vk));
             assert_eq!(u32::from(ki.wScan), key.scan);
-            assert_eq!(ki.dwExtraInfo, SELF_EXTRA_INFO);
+            assert_eq!(ki.dwExtraInfo, win_sluice::self_mark());
             assert_eq!((ki.dwFlags & KEYEVENTF_KEYUP).0 != 0, !key.is_key_down);
             assert_eq!((ki.dwFlags & KEYEVENTF_EXTENDEDKEY).0 != 0, key.extended);
         }
@@ -2920,9 +2937,10 @@ mod tap_through_tests {
     #[test]
     fn the_replay_marker_differs_from_the_menu_mask() {
         assert_ne!(REPLAY_EXTRA_INFO, MENU_MASK_EXTRA_INFO);
-        assert_ne!(SELF_EXTRA_INFO, MENU_MASK_EXTRA_INFO);
+        assert_ne!(win_sluice::self_mark(), MENU_MASK_EXTRA_INFO);
         assert_ne!(
-            SELF_EXTRA_INFO, REPLAY_EXTRA_INFO,
+            win_sluice::self_mark(),
+            REPLAY_EXTRA_INFO,
             "the caller's keys are told from ours"
         );
     }

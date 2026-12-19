@@ -130,6 +130,14 @@ pub(crate) trait SluiceControl: Send + Sync {
     /// caller's own, such as dotool's keyboard: they pass a closed sluice.
     /// Elsewhere the caller's own events are known otherwise.
     fn set_own_sources(&self, _names: &[String]) {}
+    /// How many held key events were dropped since the last call, since
+    /// they could no longer go where they were typed (Windows); taken.
+    fn take_dropped(&self) -> usize {
+        0
+    }
+    /// Windows: the `dwExtraInfo` the caller's own injected events (its
+    /// paste) carry, in place of Enigo's default mark.
+    fn set_own_mark(&self, _mark: usize) {}
 }
 
 /// Where the caller allows the sluice to hold a fresh key press: one window
@@ -208,6 +216,19 @@ impl SluiceGate {
         state.open = None;
         state.pending = None;
         state.closings += 1;
+    }
+
+    /// A look found a password field: as [`SluiceGate::shut`], and what was
+    /// held before it never goes out ([`SluiceGate::secrets`]).
+    pub fn secret_field(&self) {
+        self.shut();
+    }
+
+    /// How many password fields the looks found so far
+    /// ([`SluiceGate::secret_field`]): a key held while it was lower was
+    /// typed for another field than one a look found to take a password.
+    pub fn secrets(&self) -> u64 {
+        0
     }
 
     /// The focus moved in `window` (the application moved it, or another
@@ -2337,5 +2358,51 @@ mod tests {
             plain(s.open(Release::Replay, now)),
             vec![Replay::Down("a"), Replay::Down("e")]
         );
+    }
+
+    /// Fourth reading, finding 3: focus events in a row (Chromium sends
+    /// many) keep a press waiting no longer than [`PENDING_FOR`] from the
+    /// first of them; a focus event after that wait begins a wait of its
+    /// own.
+    #[test]
+    fn reading4_focus_events_in_a_row_wait_no_longer_than_pending_for_from_the_first() {
+        let gate = SluiceGate::default();
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        gate.pend(7, now);
+        gate.pend(7, now + ms(300));
+        gate.pend(7, now + ms(450));
+        assert_eq!(gate.verdict(Some(7), now + ms(490)), GateVerdict::Hold);
+        assert_ne!(
+            gate.verdict(Some(7), now + PENDING_FOR),
+            GateVerdict::Hold,
+            "each focus event made the wait longer"
+        );
+        assert!(!gate.pending_for(Some(7), now + PENDING_FOR));
+        let later = now + PENDING_FOR + ms(10);
+        gate.pend(7, later);
+        assert!(
+            gate.pending_for(Some(7), later + ms(100)),
+            "a wait of its own"
+        );
+        assert!(!gate.pending_for(Some(7), later + PENDING_FOR));
+        // Another window's focus event begins its own wait.
+        gate.pend(8, later + ms(100));
+        assert!(gate.pending_for(Some(8), later + ms(550)));
+    }
+
+    /// Fourth reading, finding 1: the gate counts the password fields its
+    /// looks found; a shut for any other reason counts none.
+    #[test]
+    fn reading4_the_gate_counts_the_password_fields_found() {
+        let gate = SluiceGate::default();
+        assert_eq!(gate.secrets(), 0);
+        gate.shut();
+        assert_eq!(gate.secrets(), 0, "the caller stopped holding");
+        gate.secret_field();
+        assert_eq!(gate.secrets(), 1);
+        assert_eq!(gate.verdict(Some(7), Instant::now()), GateVerdict::Pass);
+        gate.secret_field();
+        assert_eq!(gate.secrets(), 2);
     }
 }

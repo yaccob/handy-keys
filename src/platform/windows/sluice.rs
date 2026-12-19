@@ -131,6 +131,23 @@ pub(super) fn is_own_injection(extra: usize) -> bool {
     matches!(extra, ENIGO_MARK | REPLAY_EXTRA_INFO | SELF_EXTRA_INFO)
 }
 
+/// The mark this listener puts on what it sends itself.
+pub(crate) fn self_mark() -> usize {
+    SELF_EXTRA_INFO
+}
+
+/// The outbox's clock; a test moves it ahead ([`super::listener::fakes`]).
+pub(crate) fn outbox_now() -> Instant {
+    #[cfg(test)]
+    {
+        Instant::now() + super::listener::fakes::AHEAD.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        Instant::now()
+    }
+}
+
 /// The virtual key Windows' "packet" carries a Unicode character in.
 const VK_PACKET: u16 = 0xE7;
 
@@ -203,7 +220,7 @@ pub(crate) fn lock_screen() {
 /// (an event whose return ends nothing) goes with the listener's own mark.
 pub(super) fn extra_of(seq: u32) -> usize {
     if seq == 0 {
-        return SELF_EXTRA_INFO;
+        return self_mark();
     }
     ((SLUICE_TAG << 32) | u64::from(seq)) as usize
 }
@@ -350,7 +367,7 @@ impl WinSluice {
                 let reaches = (looks.reaches)((looks.front)());
                 if !reaches {
                     self.waiting()
-                        .get_or_insert_with(Instant::now);
+                        .get_or_insert_with(outbox_now);
                 }
                 reaches
             },
@@ -358,7 +375,7 @@ impl WinSluice {
                 let front = (looks.front)();
                 let stale = self
                     .waiting()
-                    .is_some_and(|since| since.elapsed() >= OUTBOX_KEEP);
+                    .is_some_and(|since| outbox_now() - since >= OUTBOX_KEEP);
                 let (batch, dropped) = for_window(batch, front, stale);
                 if dropped > 0 {
                     // Never which keys: how many only.
@@ -530,6 +547,8 @@ pub(crate) fn hold_menu_mask(sluice: &mut Sluice<HeldKey>, mask_vk: u16) {
         is_key_down: true,
         mods: None,
         window: None,
+        secrets: 0,
+        waited: None,
     };
     sluice.hold_extra(MENU_MASK_ID, down, up_of(&down));
 }
@@ -551,6 +570,8 @@ fn modifier_event(vk: u16, down: bool) -> (HeldKey, usize) {
             is_key_down: down,
             mods: None,
             window: None,
+            secrets: 0,
+            waited: None,
         },
         SELF_EXTRA_INFO,
     )
@@ -567,6 +588,8 @@ fn phantom_event(down: bool) -> (HeldKey, usize) {
             is_key_down: down,
             mods: None,
             window: None,
+            secrets: 0,
+            waited: None,
         },
         SELF_EXTRA_INFO,
     )
