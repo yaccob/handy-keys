@@ -3830,7 +3830,7 @@ mod tap_through_tests {
     }
 
     /// What the sluice holds, posted as its opening would post it.
-    fn let_out(rig: &Rig, shared: &MacSluice) -> Vec<Posted> {
+    fn let_out_on_opening(rig: &Rig, shared: &MacSluice) -> Vec<Posted> {
         let out = shared.state.lock().unwrap().forget();
         rig.ctx.post_replays(std::ptr::null_mut(), out);
         posted()
@@ -3850,7 +3850,7 @@ mod tap_through_tests {
             SluiceState::Closed { held: 4 }
         );
         assert_eq!(
-            let_out(&rig, &shared),
+            let_out_on_opening(&rig, &shared),
             vec![
                 (VK_A, true, false, true),
                 (VK_A, false, false, true),
@@ -3869,7 +3869,7 @@ mod tap_through_tests {
         assert!(rig.key(VK_A, Up, 90));
         assert_eq!(posted(), vec![]);
         assert_eq!(
-            let_out(&rig, &shared),
+            let_out_on_opening(&rig, &shared),
             vec![
                 (VK_SPACE, true, false, true),
                 (VK_A, true, false, true),
@@ -3887,7 +3887,7 @@ mod tap_through_tests {
         assert!(rig.key(VK_SPACE, Up, 240));
         assert_eq!(posted(), vec![]);
         assert_eq!(
-            let_out(&rig, &shared),
+            let_out_on_opening(&rig, &shared),
             vec![
                 (VK_SPACE, true, false, true),
                 (VK_SPACE, false, false, true),
