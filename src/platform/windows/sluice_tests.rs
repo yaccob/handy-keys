@@ -577,8 +577,10 @@ fn a_click_sends_what_is_held_first() {
 #[test]
 fn the_marks_of_what_goes_out_are_told_apart() {
     assert_eq!(win_sluice::seq_of(win_sluice::extra_of(7)), Some(7));
-    assert_eq!(win_sluice::extra_of(0), REPLAY_EXTRA_INFO);
+    assert_eq!(win_sluice::extra_of(0), SELF_EXTRA_INFO);
+    assert_eq!(win_sluice::seq_of(SELF_EXTRA_INFO), None);
     assert_eq!(win_sluice::seq_of(REPLAY_EXTRA_INFO), None);
+    assert_ne!(SELF_EXTRA_INFO, REPLAY_EXTRA_INFO);
     assert_eq!(win_sluice::seq_of(MENU_MASK_EXTRA_INFO), None);
     assert_eq!(win_sluice::seq_of(0), None);
 }
@@ -1223,7 +1225,7 @@ fn modifiers_the_sluice_sends_itself_never_carry_a_mark_that_holds_them() {
     assert!(out
         .iter()
         .filter(|(k, _)| k.vk == VK_SHIFT_L)
-        .all(|(_, extra)| *extra == REPLAY_EXTRA_INFO));
+        .all(|(_, extra)| *extra == SELF_EXTRA_INFO));
 }
 
 // --- Third reading (#358): red tests ---
@@ -1366,9 +1368,9 @@ fn reading3_keys_typed_into_a_password_field_after_a_focus_event_go_there_alone(
     );
     assert!(!up(VK_Q), "its release follows its copy");
     assert_eq!(
-        sent(),
+        keys(&take_sent()),
         vec![(VK_E, true), (VK_E, false), (VK_Q, true)],
-        "e first, alone, then Q"
+        "e first, alone, then Q; nothing held before the focus event"
     );
     assert_eq!(keys(&open_all(&sluice)), vec![(VK_A, true), (VK_A, false)]);
 }
