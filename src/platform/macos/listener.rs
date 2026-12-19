@@ -1305,13 +1305,14 @@ impl CallbackCtx {
         }
         // A key typed while the caller's paste holds its modifier is the
         // person's key as typed.
+        let raw_flags = CGEvent::flags(Some(event));
         let (modifiers, flags) = if by_us {
-            (modifiers, CGEvent::flags(Some(event)))
+            (modifiers, raw_flags)
         } else {
             let own = self.own_modifiers.borrow();
             (
                 own.persons_modifiers(modifiers),
-                own.persons_flags(CGEvent::flags(Some(event))),
+                own.persons_flags(raw_flags),
             )
         };
         let kind = sl_kind(sl, part, modifiers, key);
@@ -1321,9 +1322,12 @@ impl CallbackCtx {
         drop(s);
         sl.wake.notify_all();
         let after = out.verdict == Verdict::PassAfter;
-        if after {
-            // It goes on as a copy behind what was let out (the callback's
-            // end), typed as the person typed it.
+        if out.verdict != Verdict::Hold && flags != raw_flags {
+            // Whatever goes on, as a copy behind what was let out (the
+            // callback's end) or as it came (a repeat of a key down since
+            // before the sluice closed, Escape with nothing held), goes on
+            // as the person typed it, never with the caller's ⌘ (⌘⌫ would
+            // delete a whole line).
             CGEvent::set_flags(Some(event), flags);
         }
         self.post_replays(proxy, out.release);
@@ -1450,6 +1454,11 @@ unsafe extern "C-unwind" fn event_tap_callback(
         ctx.own_modifiers.borrow_mut().reconcile(hid, combined);
         if let Ok(mut state) = ctx.state.lock() {
             reconcile_modifiers(&mut state.current_modifiers, combined);
+            // Only the person's are tracked (see below).
+            state.current_modifiers = ctx
+                .own_modifiers
+                .borrow()
+                .persons_modifiers(state.current_modifiers);
         }
         return event.as_ptr();
     }
@@ -1537,9 +1546,14 @@ unsafe extern "C-unwind" fn event_tap_callback(
             // Our own posted events (e.g. enigo typing with flags forced to
             // zero) don't reflect what the user is holding; storing them would
             // invert the FlagsChanged toggle below. Still report them with
-            // their own flags.
+            // their own flags. Another's flags carry the caller's modifiers
+            // too (its paste's ⌘, its marked ⇧): only the person's are
+            // tracked, so the person's own press of one is read as a press.
             if !posted_by_this_process(cg_event) {
-                state.current_modifiers = event_modifiers;
+                state.current_modifiers = ctx
+                    .own_modifiers
+                    .borrow()
+                    .persons_modifiers(event_modifiers);
             }
         }
 
@@ -1766,6 +1780,13 @@ unsafe extern "C-unwind" fn event_tap_callback(
                         is_key_down,
                         changed_modifier: None,
                     });
+                } else if let (Some(_), true) = (changed_modifier, by_us) {
+                    // The caller's own modifier (its paste's ⌘ through
+                    // Enigo): no input of the person's. It toggles none of
+                    // the person's modifiers (who may hold the same one),
+                    // and the manager hears nothing of it; its ⌘ is known
+                    // by `own_modifiers`, and a key of the caller's still
+                    // sees it in its own flags.
                 } else if let Some(modifier_bit) = changed_modifier {
                     // Regular modifier key — use keycode to toggle the specific bit
                     let was_set = state.current_modifiers.contains(modifier_bit);

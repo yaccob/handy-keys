@@ -691,9 +691,30 @@ fn all_held(held: &[HeldOn]) -> Modifiers {
 
 /// Adopt the modifiers keyboards hold down that the listener never heard
 /// go down (at its start, or a keyboard that just appeared): silently, so
-/// they ride along on the next event.
+/// they ride along on the next event, each as its keyboard's, so that one
+/// the caller's own keyboard holds is the caller's
+/// ([`LinuxState::persons_modifiers`]).
 fn adopt(state: &mut LinuxState, held: &[HeldOn]) {
+    for on in held {
+        note_own_keyboard(state, &on.path, &on.name);
+        *state
+            .pressed
+            .entry(on.path.clone())
+            .or_insert(Modifiers::empty()) |= on.modifiers;
+    }
     state.listener.current_modifiers |= all_held(held);
+}
+
+/// A keyboard of the caller's own typing tool ([`LinuxSluice::is_own_source`])
+/// is noted as such.
+fn note_own_keyboard(state: &mut LinuxState, path: &Path, name: &str) {
+    if state
+        .sluice
+        .as_ref()
+        .is_some_and(|sluice| sluice.is_own_source(name))
+    {
+        state.own_devices.insert(path.to_path_buf());
+    }
 }
 
 /// Snapshot which tracked modifier keys are physically held right now,
@@ -758,8 +779,20 @@ fn reconcile_tracked_modifiers(state: &mut LinuxState, held: &[HeldOn]) {
         let _ = state.listener.event_sender.send(event);
     }
     state.listener.current_modifiers |= physical & RECONCILABLE & !state.listener.current_modifiers;
-    for mods in state.pressed.values_mut() {
-        *mods &= physical;
+    // Each keyboard holds what the kernel says it holds: a modifier it no
+    // longer holds goes, one it holds unheard is adopted as its own.
+    for (path, mods) in state.pressed.iter_mut() {
+        *mods &= held
+            .iter()
+            .find(|on| &on.path == path)
+            .map_or(Modifiers::empty(), |on| on.modifiers);
+    }
+    for on in held {
+        note_own_keyboard(state, &on.path, &on.name);
+        *state
+            .pressed
+            .entry(on.path.clone())
+            .or_insert(Modifiers::empty()) |= on.modifiers & RECONCILABLE;
     }
     // A modifier no longer physically held anywhere can't produce a
     // release event that would need blocking; drop its stale blocked bit
@@ -1156,14 +1189,7 @@ fn judge(
             passes: true,
         };
     }
-    if state
-        .sluice
-        .as_ref()
-        .is_some_and(|sluice| sluice.is_own_source(source.name))
-    {
-        state.own_devices.insert(source.path.to_path_buf());
-    }
-    note_pressed(&mut state.pressed, source.path, code, value);
+    note_own_keyboard(state, source.path, source.name);
     if source.grabbed {
         state.grabbed.insert(source.path.to_path_buf());
     } else {
@@ -1346,6 +1372,9 @@ fn sluice_step(
     let now = Instant::now();
     if blocked {
         if value == KEY_PRESSED && modifier.is_none() {
+            // A hotkey's press, judged by the modifiers its keyboard sees,
+            // as the hotkeys judged it.
+            let modifiers = state.persons_modifiers(state.own_devices.contains(device.path));
             if sluice.shared.is_mark(modifiers, key) {
                 lock(&sluice.shared.state).mark();
             }
@@ -1609,17 +1638,28 @@ fn process_key_inner(
             // iff its press was.
             return state.blocked_modifiers.contains(changed_modifier);
         }
-        let prev_modifiers = state.listener.current_modifiers;
+        // Each keyboard holds its own: a modifier is up once no keyboard
+        // holds it, so the caller's Ctrl going up never takes the person's
+        // along (nor one keyboard's another's).
+        let before = state.persons_modifiers(own);
+        note_pressed(&mut state.pressed, device, code, value);
         if is_key_down {
             state.listener.current_modifiers |= changed_modifier;
-        } else {
+        } else if !state
+            .pressed
+            .values()
+            .any(|held| held.contains(changed_modifier))
+        {
             state.listener.current_modifiers &= !changed_modifier;
         }
 
-        // Only emit when the state actually changed (two keyboards holding
-        // the same modifier produce duplicate presses).
-        let changed = state.listener.current_modifiers != prev_modifiers;
+        // Only emit when the modifiers changed as the event's keyboard sees
+        // them (two keyboards holding the same modifier produce duplicate
+        // presses; the person's press of a modifier the caller holds
+        // already is a change of theirs, its release while the caller
+        // still holds it too).
         let modifiers = state.persons_modifiers(own);
+        let changed = modifiers != before;
         if changed {
             // A held-back tap-through key goes out ahead of the change.
             if !own {
