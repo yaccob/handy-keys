@@ -1186,7 +1186,8 @@ fn sluice_step(
         .or_insert(next_id);
     let key_id = (device_id << 16) | u32::from(code.0);
     let mut s = lock(&sluice.shared.state);
-    if sluice.is_own_source(device.name) {
+    let own_key = sluice.is_own_source(device.name);
+    if own_key {
         state.own_devices.insert(device.path.to_path_buf());
         if !s.config().hold_own_events {
             return step;
@@ -1194,16 +1195,19 @@ fn sluice_step(
     }
     // The modifiers the person's keyboards hold, and those only the
     // caller's own hold (its paste's Ctrl, which the desktop has down too):
-    // a key typed in that moment is the person's key as typed.
+    // a key the person typed in that moment is their key as typed. The
+    // caller's own key (held where it asks for that) keeps them all, its
+    // own Ctrl first of all.
+    let person = |path: &PathBuf| own_key || !state.own_devices.contains(path);
     let seen = state
         .forwarded
         .iter()
-        .filter(|(path, _)| !state.own_devices.contains(*path))
+        .filter(|(path, _)| person(path))
         .fold(Modifiers::empty(), |all, (_, m)| all | *m);
     let only_own = state
         .forwarded
         .iter()
-        .filter(|(path, _)| state.own_devices.contains(*path))
+        .filter(|(path, _)| !person(path))
         .fold(Modifiers::empty(), |all, (_, m)| all | *m)
         - seen;
     let modifiers = modifiers - only_own;

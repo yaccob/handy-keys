@@ -675,61 +675,84 @@ const MODIFIER_GROUPS: [(CGEventFlags, [u16; 2], u64); 4] = [
     (CGEventFlags::MaskAlternate, [0x3A, 0x3D], 0x20 | 0x40),
 ];
 
+/// Who sent a key event the tap sees, for [`OwnModifiers::note`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeySender {
+    /// The hardware (no process): its flags are the system's.
+    Hardware,
+    /// This process: the caller's paste through Enigo, or its own keys
+    /// after its text, which carry [`REPLAY_MARKER`] to pass. (What the tap
+    /// sends on itself goes behind it and never comes back to it.)
+    Us,
+    /// Anything else: another program, or the sluice's own replays, whose
+    /// flags are those of the moment the key was held. They say nothing
+    /// about whose modifiers are down now.
+    Other,
+}
+
+impl KeySender {
+    fn of(event: &CGEvent, user_data: i64) -> Self {
+        if posted_by_this_process(event) {
+            KeySender::Us
+        } else if from_hardware(event)
+            && user_data >> 32 != SLUICE_TAG
+            && user_data != REPLAY_MARKER
+        {
+            KeySender::Hardware
+        } else {
+            KeySender::Other
+        }
+    }
+}
+
 impl OwnModifiers {
-    /// A key event the tap sees, before it is judged: `by_us` when this
-    /// process posted it, `marked` when it carries [`REPLAY_MARKER`]: the
-    /// tap's copy of an event it saw already, or the caller's own keys
-    /// after its text (DanyWhere's "then a key press"), which carry that
-    /// marker to pass.
+    /// A key event the tap sees, before it is judged.
     fn note(
         &mut self,
         event_type: CGEventType,
         keycode: u16,
         flags: CGEventFlags,
-        by_us: bool,
-        marked: bool,
+        sender: KeySender,
     ) {
-        if !by_us {
-            if marked {
-                // A copy of what was noted when it came.
-                return;
-            }
-            // The system's flags: a group it has up is nobody's. (The
-            // caller's own events carry the flags it set, not the system's.)
-            for (group, codes, _) in MODIFIER_GROUPS {
-                if !flags.contains(group) {
+        let group = MODIFIER_GROUPS
+            .into_iter()
+            .find(|(_, codes, _)| codes.contains(&keycode));
+        match sender {
+            KeySender::Other => {}
+            KeySender::Us => {
+                let Some((group, _, _)) = group else {
+                    return;
+                };
+                let down = match event_type {
+                    CGEventType::KeyDown => true,
+                    CGEventType::KeyUp => false,
+                    _ => flags.contains(group),
+                };
+                if down {
+                    self.own |= group.0;
+                } else {
                     self.own &= !group.0;
-                    self.person.retain(|code| !codes.contains(code));
                 }
             }
-        }
-        let Some((group, codes, _)) = MODIFIER_GROUPS
-            .into_iter()
-            .find(|(_, codes, _)| codes.contains(&keycode))
-        else {
-            return;
-        };
-        if by_us {
-            if marked && codes.iter().any(|c| self.person.contains(c)) {
-                // The tap's copy of the person's own modifier, or the
-                // caller's while the person holds it too: the person's.
-                return;
-            }
-            let down = match event_type {
-                CGEventType::KeyDown => true,
-                CGEventType::KeyUp => false,
-                _ => flags.contains(group),
-            };
-            if down {
-                self.own |= group.0;
-            } else {
-                self.own &= !group.0;
-            }
-        } else if event_type == CGEventType::FlagsChanged {
-            // The flags speak of the system, the caller's keys included: a
-            // hardware key's change is its own press or release.
-            if !self.person.remove(&keycode) {
-                self.person.insert(keycode);
+            KeySender::Hardware => {
+                if let (Some((group, _, _)), CGEventType::FlagsChanged) = (group, event_type) {
+                    // A hardware key's change is its own press or release:
+                    // a release where the system has its group up, else the
+                    // opposite of what the key was (the group stays down
+                    // where the caller or the other side holds it too).
+                    if !flags.contains(group) || self.person.contains(&keycode) {
+                        self.person.remove(&keycode);
+                    } else {
+                        self.person.insert(keycode);
+                    }
+                }
+                // The system's flags: a group it has up is nobody's.
+                for (group, codes, _) in MODIFIER_GROUPS {
+                    if !flags.contains(group) {
+                        self.own &= !group.0;
+                        self.person.retain(|code| !codes.contains(code));
+                    }
+                }
             }
         }
     }
@@ -1181,6 +1204,11 @@ impl CallbackCtx {
         drop(s);
         sl.wake.notify_all();
         let after = out.verdict == Verdict::PassAfter;
+        if after {
+            // It goes on as a copy behind what was let out (the callback's
+            // end), typed as the person typed it.
+            CGEvent::set_flags(Some(event), flags);
+        }
         self.post_replays(proxy, out.release);
         (out.verdict == Verdict::Hold, after)
     }
@@ -1315,8 +1343,7 @@ unsafe extern "C-unwind" fn event_tap_callback(
             event_type,
             keycode,
             flags,
-            posted_by_this_process(cg_event),
-            user_data == REPLAY_MARKER,
+            KeySender::of(cg_event, user_data),
         );
     }
     if user_data >> 32 == SLUICE_TAG {
@@ -4134,8 +4161,8 @@ mod tap_through_tests {
         let (rig, shared) = sluiced_as_a_dictation();
         let cmd = CGEventFlags::MaskCommand;
         rig.send(CGEventType::FlagsChanged, VK_COMMAND, false, cmd, 0);
-        // The tap sends a copy of it on behind what it let out: whichever
-        // process the copy names, it is the person's.
+        // A marked copy of it, whichever process it names (the tap's own
+        // go on behind it and never come back), takes nothing from it.
         for pid in [0, this_process()] {
             send_marked(&rig, pid, CGEventType::FlagsChanged, VK_COMMAND, cmd);
         }
