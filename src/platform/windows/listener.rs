@@ -53,11 +53,11 @@ use crate::sluice::{KeyKind, SluiceControl, Verdict};
 /// as the person's ("HKTT" in ASCII).
 pub(super) const REPLAY_EXTRA_INFO: usize = 0x484B_5454;
 
-/// dwExtraInfo marker this listener stamps on what it sends itself: the
-/// key events sent on for a tapped tap-through key, what the sluice lets
-/// out from inside the hook and the modifiers it presses or lifts around a
-/// key. The hook passes them through untouched ("HKSF" in ASCII).
-pub(super) const SELF_EXTRA_INFO: usize = 0x484B_5346;
+// What this listener sends itself (the key events sent on for a tapped
+// tap-through key, what the sluice lets out from inside the hook, the
+// modifiers it presses or lifts around a key) carries its own mark,
+// `win_sluice::self_mark`, made at random once per process; the hook
+// passes it through untouched.
 
 /// A held-back key event, as needed to send it again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,7 +130,7 @@ fn replay_inputs(keys: &[HeldKey]) -> Vec<INPUT> {
                         wScan: k.scan as u16,
                         dwFlags: flags,
                         time: 0,
-                        dwExtraInfo: SELF_EXTRA_INFO,
+                        dwExtraInfo: win_sluice::self_mark(),
                     },
                 },
             }
@@ -216,7 +216,7 @@ const MENU_MASK_VK: u16 = 0xE8;
 /// dwExtraInfo marker stamped on injected mask events so the keyboard hook
 /// recognizes its own injections and passes them through untouched
 /// ("HKMM" in ASCII).
-const MENU_MASK_EXTRA_INFO: usize = 0x484B_4D4D;
+pub(super) const MENU_MASK_EXTRA_INFO: usize = 0x484B_4D4D;
 
 // WTS session notification plumbing not exposed by the `windows` crate bindings.
 const NOTIFY_FOR_THIS_SESSION: u32 = 0;
@@ -557,7 +557,7 @@ fn end_unheard_presses(ctx: &mut HookContext) {
         sluice.outbox.end_presses(
             |(k, _)| (k.vk, k.scan),
             |(k, _)| k.is_key_down,
-            |(k, _)| (up_of(k), SELF_EXTRA_INFO),
+            |(k, _)| (up_of(k), win_sluice::self_mark()),
         );
         // Nothing vouches for a modifier the person held any more.
         sluice.typed_mods.store(0, Ordering::SeqCst);
@@ -1226,7 +1226,14 @@ unsafe fn watch_focus() -> Vec<windows::Win32::UI::Accessibility::HWINEVENTHOOK>
 /// into it alone and what was held before keeps waiting ([`settle_split`]).
 /// Only the window in front counts, and none of this process's (its
 /// WebView2's windows are other processes' children of ours,
-/// [`focus_counts`]).
+/// [`focus_counts`]). Focus events in a row wait [`crate::sluice::PENDING_FOR`]
+/// from the first of them, not from each.
+///
+/// The person's own Tab from a user name into a password field moves no
+/// focus while the sluice holds: the Tab is held like any key, and what is
+/// typed after it waits behind it; replayed in order, the Tab moves the
+/// focus and what was typed after it lands in the password field, the
+/// field it was typed for.
 unsafe extern "system" fn focus_moved(
     _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
     _event: u32,
@@ -1241,10 +1248,27 @@ unsafe extern "system" fn focus_moved(
             if let Some(sluice) = ctx.as_ref().and_then(|ctx| ctx.sluice.as_ref()) {
                 let front = (sluice.looks.front)();
                 if let Some(front) = front.filter(|f| focus_counts(window.0 as isize, Some(*f))) {
+                    let now = Instant::now();
                     if let Some(mut state) = sluice.lock() {
+                        // The wait of the focus events before is over: the
+                        // last look decided what was typed during it,
+                        // before a new wait begins.
+                        if !sluice.shared.gate.pending_for(Some(front), now) {
+                            let settled = settle_split(sluice, &mut state, now);
+                            if !settled.is_empty() {
+                                // Sent by the watcher, never under a lock.
+                                sluice.push_numbered(
+                                    settled
+                                        .into_iter()
+                                        .map(|replay| crate::sluice::Numbered { seq: 0, replay })
+                                        .collect(),
+                                );
+                            }
+                        }
                         state.split_here();
                     }
-                    sluice.shared.gate.pend(front, Instant::now());
+                    sluice.shared.gate.pend(front, now);
+                    sluice.shared.wake.notify_all();
                 }
             }
         }
@@ -1328,7 +1352,11 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             // Only the caller's own injected events pass the sluice as
             // such; another program's (a remapping tool, an on-screen
             // keyboard) are typed keys, held in order with the others.
-            let own_injection = injected && win_sluice::is_own_injection(kb_struct.dwExtraInfo);
+            let own_injection = injected
+                && ctx
+                    .sluice
+                    .as_ref()
+                    .is_some_and(|s| s.is_own_injection(kb_struct.dwExtraInfo));
             let injection = if !injected {
                 Injection::Typed
             } else if own_injection {
@@ -1358,10 +1386,9 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             // What we sent on (a tapped tap-through key, what the sluice let
             // out, a modifier around a key): its original was judged already.
             // The caller's own keys pass too.
-            if matches!(kb_struct.dwExtraInfo, SELF_EXTRA_INFO | REPLAY_EXTRA_INFO) {
-                if kb_struct.dwExtraInfo == SELF_EXTRA_INFO
-                    && is_altgr_phantom_ctrl(vk_code, scan_code)
-                {
+            let self_mark = win_sluice::self_mark();
+            if kb_struct.dwExtraInfo == self_mark || kb_struct.dwExtraInfo == REPLAY_EXTRA_INFO {
+                if kb_struct.dwExtraInfo == self_mark && is_altgr_phantom_ctrl(vk_code, scan_code) {
                     ctx.altgr_phantom_ctrl = is_key_down;
                 }
                 return;
@@ -1374,7 +1401,8 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 is_key_down,
                 mods: None,
                 window: None,
-                secrets: 0,
+                // Typed now: for the field the looks know of now.
+                secrets: ctx.sluice.as_ref().map_or(0, |s| s.shared.gate.secrets()),
                 waited: None,
             };
 
@@ -1619,9 +1647,11 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
 /// What follows a key event for the sluice once the hook's borrow is over:
 /// a modifier event that reaches the system moves the system's modifiers
 /// along ([`WinSluice::note_modifier`]), whoever sent it but the caller
-/// (its paste, Enigo's mark, and its own keys, [`REPLAY_EXTRA_INFO`]:
-/// [`WinSluice::note_own_modifier`]), one typed on the keyboard the
-/// person's too ([`WinSluice::typed_mods`]), AltGr's phantom Ctrl its own
+/// (its paste, its own mark, and its own keys, [`REPLAY_EXTRA_INFO`]:
+/// [`WinSluice::note_own_modifier`]), one typed on the keyboard or
+/// injected by another program (an assistive program, a remote control,
+/// which may hold it) the person's too ([`WinSluice::typed_mods`]), never
+/// one of this listener's own, AltGr's phantom Ctrl its own
 /// state ([`WinSluice::phantom_down`]), and a Win+L the sluice kept from
 /// the system locks the screen.
 unsafe fn after_sluice(wparam: WPARAM, lparam: LPARAM, blocked: bool) {
@@ -1639,12 +1669,14 @@ unsafe fn after_sluice(wparam: WPARAM, lparam: LPARAM, blocked: bool) {
         } else if !blocked {
             let injected = (kb_struct.flags.0 & LLKHF_INJECTED.0) != 0;
             let extra = kb_struct.dwExtraInfo;
-            if injected && matches!(extra, win_sluice::ENIGO_MARK | REPLAY_EXTRA_INFO) {
+            if injected && sluice.is_callers(extra) {
                 // The caller's paste and keys: never a key's modifier.
                 sluice.note_own_modifier(vk, down);
             } else {
                 sluice.note_modifier(vk, down);
-                if !injected {
+                let ours = injected
+                    && (extra == win_sluice::self_mark() || win_sluice::seq_of(extra).is_some());
+                if !ours {
                     sluice.note_typed_modifier(vk, down);
                 }
             }
@@ -1672,10 +1704,14 @@ fn sluice_tap(ctx: &mut HookContext, events: &[HeldKey], follow: Option<HeldKey>
     }
     let now = Instant::now();
     let settled = settle_split(&sluice, &mut state, now);
-    ctx.sluice_out
-        .extend(settled.into_iter().map(|r| (key_of(r), SELF_EXTRA_INFO)));
+    ctx.sluice_out.extend(
+        settled
+            .into_iter()
+            .map(|r| (key_of(r), win_sluice::self_mark())),
+    );
     let mods = key_mods(&sluice, &state);
     let window = (sluice.looks.front)();
+    let secrets = sluice.shared.gate.secrets();
     // Win, or a key with it, after the tap: the shell's, as anywhere.
     let shell = follow.is_some_and(|f| {
         f.is_key_down
@@ -1694,26 +1730,38 @@ fn sluice_tap(ctx: &mut HookContext, events: &[HeldKey], follow: Option<HeldKey>
             let event = HeldKey {
                 mods,
                 window,
+                secrets,
                 ..event
             };
             let out = state.on_key(u32::from(event.vk), part, KeyKind::Plain, now, || event);
             ctx.sluice_out.extend(
                 out.release
                     .into_iter()
-                    .map(|r| (key_of(r), SELF_EXTRA_INFO)),
+                    .map(|r| (key_of(r), win_sluice::self_mark())),
             );
             if out.verdict != Verdict::Hold {
-                ctx.sluice_out.push((event, SELF_EXTRA_INFO));
+                ctx.sluice_out.push((event, win_sluice::self_mark()));
             }
         }
     } else {
         // Nothing may wait for this window: what is held goes first, then
         // the tap, in order.
         let ahead = state.take_ahead();
-        ctx.sluice_out
-            .extend(ahead.into_iter().map(|r| (key_of(r), SELF_EXTRA_INFO)));
-        ctx.sluice_out
-            .extend(all.map(|e| (HeldKey { window, ..e }, SELF_EXTRA_INFO)));
+        ctx.sluice_out.extend(
+            ahead
+                .into_iter()
+                .map(|r| (key_of(r), win_sluice::self_mark())),
+        );
+        ctx.sluice_out.extend(all.map(|e| {
+            (
+                HeldKey {
+                    window,
+                    secrets,
+                    ..e
+                },
+                win_sluice::self_mark(),
+            )
+        }));
         if follow.is_some_and(|f| f.is_key_down && matches!(f.vk, 0x5B | 0x5C)) {
             ctx.win_copied = true;
         }
@@ -1800,8 +1848,10 @@ fn sluice_key(
     let settled = sluice.lock().is_some_and(|mut state| {
         let out = settle_split(&sluice, &mut state, Instant::now());
         let any = !out.is_empty();
-        ctx.sluice_out
-            .extend(out.into_iter().map(|r| (key_of(r), SELF_EXTRA_INFO)));
+        ctx.sluice_out.extend(
+            out.into_iter()
+                .map(|r| (key_of(r), win_sluice::self_mark())),
+        );
         any
     });
     let blocked = judge_key(ctx, &sluice, key_id, part, key, this_key, injection);
@@ -1814,7 +1864,7 @@ fn sluice_key(
         window: front,
         ..this_key
     };
-    ctx.sluice_out.push((copy, SELF_EXTRA_INFO));
+    ctx.sluice_out.push((copy, win_sluice::self_mark()));
     true
 }
 
@@ -1831,15 +1881,18 @@ fn judge_key(
     let sluice = Arc::clone(sluice);
     // A key-up or repeat of a press that still waits in the outbox (its
     // window wasn't reachable) follows it there, so it never goes out down
-    // without its release.
+    // without its release, and belongs where its press does: it goes out,
+    // or is dropped, with it ([`win_sluice::for_window`]).
+    let same_key = |(k, _): &(HeldKey, usize)| k.vk == this_key.vk && k.scan == this_key.scan;
     if part != PressPart::Down
         && sluice.outbox.waiting() > 0
-        && sluice.outbox.holds_press(
-            |(k, _)| k.vk == this_key.vk && k.scan == this_key.scan,
-            |(k, _)| k.is_key_down,
-        )
+        && sluice.outbox.holds_press(same_key, |(k, _)| k.is_key_down)
     {
-        ctx.sluice_out.push((this_key, SELF_EXTRA_INFO));
+        let this_key = match sluice.outbox.last_where(same_key) {
+            Some((press, _)) => with_press_place(this_key, &press),
+            None => this_key,
+        };
+        ctx.sluice_out.push((this_key, win_sluice::self_mark()));
         return true;
     }
     let Some(mut state) = sluice.lock() else {
@@ -1856,6 +1909,11 @@ fn judge_key(
         window: (sluice.looks.front)(),
         ..this_key
     };
+    // A repeat or key-up of a press held belongs where its press does.
+    let this_key = match state.held_press(key_id) {
+        Some(press) if part != PressPart::Down => with_press_place(this_key, press),
+        _ => this_key,
+    };
     // Win+L after a Win the sluice sent as a copy: the system's Win is an
     // injected one, with which L wouldn't lock. L goes nowhere and the
     // screen is locked as Win+L would have.
@@ -1865,7 +1923,7 @@ fn judge_key(
         ctx.sluice_out.extend(
             out.release
                 .into_iter()
-                .map(|r| (key_of(r), SELF_EXTRA_INFO)),
+                .map(|r| (key_of(r), win_sluice::self_mark())),
         );
         ctx.lock_screen = true;
         return true;
@@ -1888,7 +1946,7 @@ fn judge_key(
                 if mods.is_none() || mods == Some(sluice.sys_mods.load(Ordering::SeqCst)) {
                     return false;
                 }
-                ctx.sluice_out.push((this_key, SELF_EXTRA_INFO));
+                ctx.sluice_out.push((this_key, win_sluice::self_mark()));
                 return true;
             }
             // Nothing known of the field, in the window the keys were
@@ -1902,19 +1960,31 @@ fn judge_key(
     ctx.sluice_out.extend(
         out.release
             .into_iter()
-            .map(|r| (key_of(r), SELF_EXTRA_INFO)),
+            .map(|r| (key_of(r), win_sluice::self_mark())),
     );
     match out.verdict {
         Verdict::Hold => true,
         Verdict::PassAfter => {
             // It follows what just went out, as a copy.
-            ctx.sluice_out.push((this_key, SELF_EXTRA_INFO));
+            ctx.sluice_out.push((this_key, win_sluice::self_mark()));
             if kind == KeyKind::Shell && key.is_none() {
                 ctx.win_copied = true;
             }
             true
         }
         Verdict::Untouched => false,
+    }
+}
+
+/// A repeat's or key-up's `key` as it belongs to its `press`: the window and
+/// the field it was typed for, and its wait for a window a replay reaches,
+/// so the two go out together or are dropped together, never one alone.
+fn with_press_place(key: HeldKey, press: &HeldKey) -> HeldKey {
+    HeldKey {
+        window: press.window,
+        secrets: press.secrets,
+        waited: press.waited,
+        ..key
     }
 }
 
@@ -1925,8 +1995,10 @@ fn close_sluice_on_trigger(ctx: &mut HookContext, key: Key) {
         return;
     };
     let trigger = sluice.shared.is_trigger(ctx.current_modifiers, Some(key));
+    let window = (sluice.looks.front)();
+    let secrets = sluice.shared.gate.secrets();
     if let Some(mut state) = sluice.lock() {
-        hold_menu_mask(&mut state, MENU_MASK_VK);
+        hold_menu_mask(&mut state, MENU_MASK_VK, window, secrets);
         if trigger {
             state.close(Instant::now());
         }
@@ -1940,13 +2012,18 @@ fn close_sluice_on_trigger(ctx: &mut HookContext, key: Key) {
 /// once the caller's look answered or [`crate::sluice::PENDING_FOR`] is over:
 /// a gate open for the window in front keeps it where it is; a password
 /// field, or no answer, lets it out now, alone, into the field it was typed
-/// in, while what was held before keeps waiting. Nothing while the look is
-/// still awaited.
+/// in, as typed for the field the looks know of now (so a password field
+/// found keeps it), while what was held before keeps waiting. A gate that
+/// opened and ran out since keeps it where it is too: the next fresh press
+/// lets out everything held, in the order typed, ahead of it
+/// ([`MayHold::LetOutFirst`]), so nothing typed later goes out before what
+/// was typed earlier. Nothing while the look is still awaited.
 pub(super) fn settle_split(
     sluice: &WinSluice,
     state: &mut crate::sluice::Sluice<HeldKey>,
     now: Instant,
 ) -> Vec<crate::sluice::Replay<HeldKey>> {
+    use crate::sluice::{GateVerdict, Replay};
     if !state.has_split() {
         return Vec::new();
     }
@@ -1955,11 +2032,25 @@ pub(super) fn settle_split(
     if gate.pending_for(front, now) {
         return Vec::new();
     }
-    if gate.verdict(front, now) == crate::sluice::GateVerdict::Hold {
-        state.keep_split();
-        return Vec::new();
+    match gate.verdict(front, now) {
+        GateVerdict::Hold | GateVerdict::LetOutFirst => {
+            state.keep_split();
+            Vec::new()
+        }
+        GateVerdict::Pass => {
+            let secrets = gate.secrets();
+            let now_field = |key: HeldKey| HeldKey { secrets, ..key };
+            state
+                .take_after_split()
+                .into_iter()
+                .map(|replay| match replay {
+                    Replay::Down(k) => Replay::Down(now_field(k)),
+                    Replay::RepeatAsPress(k) => Replay::RepeatAsPress(now_field(k)),
+                    Replay::Up(k) => Replay::Up(now_field(k)),
+                })
+                .collect()
+        }
     }
-    state.take_after_split()
 }
 
 /// A replayed event numbered `seq` came back through the hook: what was
@@ -1972,8 +2063,10 @@ fn sluice_replayed(ctx: &mut HookContext, seq: u32) {
         .lock()
         .map(|mut s| s.on_replayed(seq))
         .unwrap_or_default();
-    ctx.sluice_out
-        .extend(rest.into_iter().map(|r| (key_of(r), SELF_EXTRA_INFO)));
+    ctx.sluice_out.extend(
+        rest.into_iter()
+            .map(|r| (key_of(r), win_sluice::self_mark())),
+    );
 }
 
 /// A mouse button went down while the sluice holds: where its policy says
@@ -1995,8 +2088,10 @@ fn sluice_click(ctx: &mut HookContext, button: Key, x_button: u32) -> Option<INP
     if out.is_empty() {
         return None;
     }
-    ctx.sluice_out
-        .extend(out.into_iter().map(|r| (key_of(r), SELF_EXTRA_INFO)));
+    ctx.sluice_out.extend(
+        out.into_iter()
+            .map(|r| (key_of(r), win_sluice::self_mark())),
+    );
     Some(input)
 }
 
@@ -2026,10 +2121,8 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     }
 
     // A click the sluice sent on behind the keys it let out: judged already.
-    if matches!(
-        (*(lparam.0 as *const MSLLHOOKSTRUCT)).dwExtraInfo,
-        SELF_EXTRA_INFO | REPLAY_EXTRA_INFO
-    ) {
+    let extra = (*(lparam.0 as *const MSLLHOOKSTRUCT)).dwExtraInfo;
+    if extra == win_sluice::self_mark() || extra == REPLAY_EXTRA_INFO {
         return CallNextHookEx(None, code, wparam, lparam);
     }
 

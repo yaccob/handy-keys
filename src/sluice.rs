@@ -154,20 +154,23 @@ pub struct SluiceGate {
 
 /// A gate's state: the window it is open for and until when (`None`:
 /// shut), the window whose focus moved and until when a press there waits
-/// for the next look ([`SluiceGate::pend`]), and how often it was shut or
-/// let run out ([`SluiceGate::ticket`]).
+/// for the next look ([`SluiceGate::pend`]), how often it was shut or let
+/// run out ([`SluiceGate::ticket`]), and how many password fields the
+/// looks found ([`SluiceGate::secrets`]).
 #[derive(Debug, Default)]
 struct GateOpen {
     open: Option<(isize, Instant)>,
     pending: Option<(isize, Instant)>,
     closings: u64,
+    secrets: u64,
 }
 
 /// How long a press typed after the focus moved waits for the caller's
 /// next look at the field ([`SluiceGate::pend`]); past it nothing known
 /// holds it any more. A look begins at most a tenth of a second after the
 /// focus moved and takes a quarter of a second at most (DanyWhere's
-/// `LOOK_EVERY` and `LOOK_WITHIN`).
+/// `LOOK_EVERY` and `LOOK_WITHIN`). It counts from the first of focus
+/// events in a row (Chromium sends many), never from each.
 pub const PENDING_FOR: Duration = Duration::from_millis(500);
 
 /// The window a Linux caller opens the gate for: the listener under the grab
@@ -219,16 +222,22 @@ impl SluiceGate {
     }
 
     /// A look found a password field: as [`SluiceGate::shut`], and what was
-    /// held before it never goes out ([`SluiceGate::secrets`]).
+    /// held before it never goes out ([`SluiceGate::secrets`]): it was
+    /// typed for another field, and the password field may have the focus
+    /// when it would go out.
     pub fn secret_field(&self) {
-        self.shut();
+        let mut state = self.state();
+        state.open = None;
+        state.pending = None;
+        state.closings += 1;
+        state.secrets += 1;
     }
 
     /// How many password fields the looks found so far
     /// ([`SluiceGate::secret_field`]): a key held while it was lower was
     /// typed for another field than one a look found to take a password.
     pub fn secrets(&self) -> u64 {
-        0
+        self.state().secrets
     }
 
     /// The focus moved in `window` (the application moved it, or another
@@ -236,11 +245,17 @@ impl SluiceGate {
     /// the focus takes, so a fresh press there is held behind what is held
     /// until the caller's next look ([`SluiceGate::allow_since`] keeps
     /// it, [`SluiceGate::shut`] lets it go there alone), for
-    /// [`PENDING_FOR`] at most. A look begun before opens nothing.
+    /// [`PENDING_FOR`] at most, counted from the first focus event of those
+    /// in a row in that window: a focus event while a press there still
+    /// waits keeps its end. A look begun before opens nothing.
     pub fn pend(&self, window: isize, now: Instant) {
         let mut state = self.state();
         state.open = None;
-        state.pending = Some((window, now + PENDING_FOR));
+        let until = match state.pending {
+            Some((w, until)) if w == window && now < until => until,
+            _ => now + PENDING_FOR,
+        };
+        state.pending = Some((window, until));
         state.closings += 1;
     }
 
@@ -639,6 +654,17 @@ impl<E> Sluice<E> {
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     fn before_mark(mark: Option<usize>, held: usize) -> usize {
         mark.map_or(0, |at| at.min(held))
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    /// The last press of `key_id` held, which a repeat or key-up held now
+    /// belongs to.
+    pub(crate) fn held_press(&self, key_id: u32) -> Option<&E> {
+        self.queue
+            .iter()
+            .rev()
+            .find(|h| h.key == key_id && h.part == PressPart::Down)
+            .map(|h| &h.event)
     }
 
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -1227,6 +1253,12 @@ impl<T> Outbox<T> {
         self.flush(reaches, send);
     }
 
+    /// Changes each event that waits, in place (Windows: notes since when
+    /// it waits for a window a replay reaches).
+    pub(crate) fn each_waiting(&self, f: impl FnMut(&mut T)) {
+        self.queue().iter_mut().for_each(f);
+    }
+
     /// How many events wait.
     pub(crate) fn waiting(&self) -> usize {
         self.queue().len()
@@ -1259,6 +1291,14 @@ impl<T> Outbox<T> {
             .collect();
         ups.sort_by_key(|(i, _)| *i);
         queue.extend(ups.into_iter().map(|(_, e)| e));
+    }
+
+    /// The last event waiting that `is_of` names.
+    pub(crate) fn last_where(&self, is_of: impl Fn(&T) -> bool) -> Option<T>
+    where
+        T: Clone,
+    {
+        self.queue().iter().rev().find(|e| is_of(e)).cloned()
     }
 
     /// Whether the last event waiting that `is_of` names is one that

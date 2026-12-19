@@ -8,8 +8,11 @@
 //!   [`SLUICE_TAG`] and their number in `dwExtraInfo`, so the hook knows
 //!   them and ends the draining at the last; events let out from inside the
 //!   hook, and the modifiers pressed or lifted around a key, carry the
-//!   listener's own mark ([`SELF_EXTRA_INFO`]) and are never judged again.
-//!   The caller's own keys after its text carry [`REPLAY_EXTRA_INFO`]: they
+//!   listener's own mark ([`self_mark`], made at random once per process,
+//!   so no other program carries it by chance or by guess) and are never
+//!   judged again. The caller's own keys after its text carry
+//!   [`REPLAY_EXTRA_INFO`] and its paste the mark it names
+//!   ([`WinSluice::own_mark`], Enigo's default until it names one): they
 //!   pass too, and their modifiers are the caller's, never the person's.
 //! - **Where it holds:** a fresh press is held only while the caller's
 //!   [`SluiceGate`] is open for the window in front (no password field
@@ -19,9 +22,14 @@
 //! - **Where it lets out:** into a window a replay reaches; while none is in
 //!   front, what goes out waits in an [`Outbox`] and follows once one is,
 //!   so no key is sent where Windows would drop it. A press goes only into
-//!   the window it was typed in ([`HeldKey::window`]): where another window
-//!   is in front by then, or it waited longer than [`OUTBOX_KEEP`], it is
-//!   dropped with its release, and the log says how many ([`for_window`]).
+//!   the window it was typed in ([`HeldKey::window`]) and the field it was
+//!   typed for: where another window is in front by then, or none known
+//!   for it, where a look found a password field since it was typed
+//!   ([`HeldKey::secrets`]), or where it waited longer than [`OUTBOX_KEEP`]
+//!   for a window a replay reaches ([`HeldKey::waited`]), it is dropped
+//!   with its repeats and release, also where these come later; the log
+//!   and the caller hear how many ([`for_window`],
+//!   [`SluiceControl::take_dropped`]), never which.
 //!   Nothing goes out while a modifier of the caller's is down (its paste's
 //!   Ctrl, its Ctrl+Enter), so no key goes out with it.
 //! - **After the focus moved:** what is typed waits behind what is held
@@ -59,14 +67,16 @@
 //! - **Other programs' keys:** a key another program injected (a password
 //!   manager's auto-type, a remapping tool, an on-screen keyboard) is never
 //!   held: it goes on at once, as without the sluice, ahead of what is held.
-//!   The caller's own events pass too ([`is_own_injection`]).
+//!   A modifier such a program holds is the person's, as one typed is
+//!   ([`WinSluice::typed_mods`]). The caller's own events pass too
+//!   ([`WinSluice::is_own_injection`]).
 //! - **What `SendInput` refused** (another desktop came between the look and
 //!   the send) waits first in line for the next send; a modifier pressed
 //!   for a key that didn't go is let go of again.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -79,7 +89,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use super::keycode::is_altgr_phantom_ctrl;
 use super::listener::{
     async_key_down, front_rights, front_window, on_input_desktop, refuses_our_messages, HeldKey,
-    REPLAY_EXTRA_INFO, SELF_EXTRA_INFO,
+    MENU_MASK_EXTRA_INFO, REPLAY_EXTRA_INFO,
 };
 use crate::platform::state::replay_reaches;
 use crate::sluice::{
@@ -121,19 +131,44 @@ const SPLIT_LOOK: Duration = Duration::from_millis(20);
 
 /// The `dwExtraInfo` Enigo marks its events with by default
 /// (`enigo::EVENT_MARKER`): the caller's own paste, which passes a closed
-/// sluice ([`crate::SluiceConfig::hold_own_events`]).
+/// sluice ([`crate::SluiceConfig::hold_own_events`]), until the caller
+/// names a mark of its own ([`WinSluice::own_mark`]). Any program that
+/// drives Enigo carries it too.
 pub(super) const ENIGO_MARK: usize = 100;
 
-/// Whether an injected event is the caller's own (its paste, its keys) or
-/// this listener's: those pass a closed sluice; any other program's are
-/// never held.
-pub(super) fn is_own_injection(extra: usize) -> bool {
-    matches!(extra, ENIGO_MARK | REPLAY_EXTRA_INFO | SELF_EXTRA_INFO)
-}
+/// The fixed mark this listener's own events carried before it made one
+/// per process ("HKSF"); never its own now.
+const FIXED_SELF_MARK: usize = 0x484B_5346;
 
-/// The mark this listener puts on what it sends itself.
+/// The mark this listener puts on what it sends itself (what it lets out
+/// from inside the hook, the modifiers around a key, a click sent on):
+/// made at random once per process, so no other program's event carries
+/// it, by chance or by a guess of a fixed number. Never a mark of the
+/// caller's, Enigo's, the menu mask's or the sluice's numbered events.
 pub(crate) fn self_mark() -> usize {
-    SELF_EXTRA_INFO
+    static MARK: OnceLock<usize> = OnceLock::new();
+    *MARK.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let mut attempt = 0u64;
+        loop {
+            // RandomState's keys are random per process.
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u32(std::process::id());
+            hasher.write_u64(attempt);
+            let mark = hasher.finish() as usize;
+            let taken = [
+                0,
+                ENIGO_MARK,
+                REPLAY_EXTRA_INFO,
+                MENU_MASK_EXTRA_INFO,
+                FIXED_SELF_MARK,
+            ];
+            if !taken.contains(&mark) && seq_of(mark).is_none() {
+                return mark;
+            }
+            attempt += 1;
+        }
+    })
 }
 
 /// The outbox's clock; a test moves it ahead ([`super::listener::fakes`]).
@@ -260,8 +295,16 @@ pub(crate) struct WinSluice {
     /// Whether AltGr's phantom Left Ctrl is down for the system: lifted and
     /// pressed again with its Right Alt.
     pub phantom_down: AtomicBool,
-    /// Since when what goes out waits for a window a replay reaches.
-    pub waiting_since: Mutex<Option<Instant>>,
+    /// The `dwExtraInfo` of the caller's paste ([`ENIGO_MARK`] until it
+    /// names its own, [`crate::HotkeyManager::set_sluice_own_mark`]).
+    pub own_mark: AtomicUsize,
+    /// The keys (virtual key, scan code) whose press was dropped and whose
+    /// release hasn't come yet ([`for_window`]): their repeats and release
+    /// are dropped too, in whatever batch they come.
+    pub dropped_presses: Mutex<Vec<(u16, u32)>>,
+    /// How many key events were dropped since the caller last asked
+    /// ([`SluiceControl::take_dropped`]).
+    pub dropped: AtomicUsize,
 }
 
 /// Whether the hook may hold a fresh press for the window in front.
@@ -309,8 +352,23 @@ impl WinSluice {
             own_mods: AtomicU8::new(0),
             typed_mods: AtomicU8::new(0),
             phantom_down: AtomicBool::new(false),
-            waiting_since: Mutex::new(None),
+            own_mark: AtomicUsize::new(ENIGO_MARK),
+            dropped_presses: Mutex::new(Vec::new()),
+            dropped: AtomicUsize::new(0),
         })
+    }
+
+    /// Whether an injected event's `extra` is the caller's own (its paste,
+    /// its keys) or this listener's: those pass a closed sluice; any other
+    /// program's are never held.
+    pub(crate) fn is_own_injection(&self, extra: usize) -> bool {
+        self.is_callers(extra) || extra == self_mark()
+    }
+
+    /// Whether `extra` marks the caller's own events: its paste
+    /// ([`WinSluice::own_mark`]) and its keys ([`REPLAY_EXTRA_INFO`]).
+    pub(crate) fn is_callers(&self, extra: usize) -> bool {
+        extra == self.own_mark.load(Ordering::SeqCst) || extra == REPLAY_EXTRA_INFO
     }
 
     /// The sluice's state; a panic under its lock loses nothing held.
@@ -366,22 +424,32 @@ impl WinSluice {
                 }
                 let reaches = (looks.reaches)((looks.front)());
                 if !reaches {
-                    self.waiting()
-                        .get_or_insert_with(outbox_now);
+                    // Each event's wait for a window a replay reaches
+                    // begins at the first look that found none.
+                    let now = outbox_now();
+                    self.outbox.each_waiting(|(key, _)| {
+                        key.waited.get_or_insert(now);
+                    });
                 }
                 reaches
             },
             |batch, handed| {
                 let front = (looks.front)();
-                let stale = self
-                    .waiting()
-                    .is_some_and(|since| outbox_now() - since >= OUTBOX_KEEP);
-                let (batch, dropped) = for_window(batch, front, stale);
+                let secrets = self.shared.gate.secrets();
+                let (batch, gone) = {
+                    let mut presses = self
+                        .dropped_presses
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for_window(batch, front, secrets, outbox_now(), &mut presses)
+                };
+                let dropped = gone.len();
                 if dropped > 0 {
+                    self.dropped.fetch_add(dropped, Ordering::SeqCst);
                     // Never which keys: how many only.
                     let _ = writeln!(
                         std::io::stderr(),
-                        "handy-keys: the sluice dropped {dropped} key events typed for a window no longer in front"
+                        "handy-keys: the sluice dropped {dropped} key events that could no longer go where they were typed"
                     );
                 }
                 let now_down = modifiers_down_now() & !self.own_mods.load(Ordering::SeqCst);
@@ -397,26 +465,40 @@ impl WinSluice {
                 }
                 // A modifier pressed again for the person who let go of it
                 // meanwhile: let go of it for the system too.
-                let gone = keep
+                let gone_mods = keep
                     & !self.typed_mods.load(Ordering::SeqCst)
                     & modifiers_down_now()
                     & !SHIFT_BITS;
-                if gone != 0 {
-                    let _ = (looks.send)(&releases_of(gone, phantom));
+                if gone_mods != 0 {
+                    let _ = (looks.send)(&releases_of(gone_mods, phantom));
                 }
-                if unsent.is_empty() {
-                    *self.waiting() = None;
-                }
+                self.replayed_without_coming_back(&gone);
                 unsent
             },
         );
     }
 
-    /// Since when what goes out waits ([`WinSluice::waiting_since`]).
-    fn waiting(&self) -> MutexGuard<'_, Option<Instant>> {
-        self.waiting_since
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// Replayed events the outbox dropped (`marks`) never come back through
+    /// the hook: where the last of a replay is among them, the draining
+    /// ends as if it came back, and what was typed meanwhile goes out
+    /// behind it, rather than wait for the drain's timeout. Called with no
+    /// lock held but the outbox's turn.
+    fn replayed_without_coming_back(&self, marks: &[usize]) {
+        let seqs: Vec<u32> = marks.iter().filter_map(|m| seq_of(*m)).collect();
+        if seqs.is_empty() {
+            return;
+        }
+        let rest: Vec<Replay<HeldKey>> = match self.lock() {
+            Some(mut state) => seqs
+                .iter()
+                .flat_map(|seq| state.on_replayed(*seq))
+                .collect(),
+            None => return,
+        };
+        if !rest.is_empty() {
+            self.outbox
+                .push(rest.into_iter().map(|r| (key_of(r), self_mark())));
+        }
     }
 
     /// Whether every modifier of the caller's is up: one whose release the
@@ -535,8 +617,15 @@ pub(crate) fn holds_menu_modifier(sluice: &Sluice<HeldKey>) -> bool {
 
 /// A hotkey of the caller went down while the sluice holds an Alt or Win
 /// press: a menu mask goes behind it in the queue, so its replayed release
-/// opens no menu, as the hook's own mask does for the shell now.
-pub(crate) fn hold_menu_mask(sluice: &mut Sluice<HeldKey>, mask_vk: u16) {
+/// opens no menu, as the hook's own mask does for the shell now. It belongs
+/// where the keys typed now do (`window`, `secrets`), so it goes out or is
+/// dropped with them.
+pub(crate) fn hold_menu_mask(
+    sluice: &mut Sluice<HeldKey>,
+    mask_vk: u16,
+    window: Option<isize>,
+    secrets: u64,
+) {
     if !holds_menu_modifier(sluice) {
         return;
     }
@@ -546,8 +635,8 @@ pub(crate) fn hold_menu_mask(sluice: &mut Sluice<HeldKey>, mask_vk: u16) {
         extended: false,
         is_key_down: true,
         mods: None,
-        window: None,
-        secrets: 0,
+        window,
+        secrets,
         waited: None,
     };
     sluice.hold_extra(MENU_MASK_ID, down, up_of(&down));
@@ -573,7 +662,7 @@ fn modifier_event(vk: u16, down: bool) -> (HeldKey, usize) {
             secrets: 0,
             waited: None,
         },
-        SELF_EXTRA_INFO,
+        self_mark(),
     )
 }
 
@@ -591,7 +680,7 @@ fn phantom_event(down: bool) -> (HeldKey, usize) {
             secrets: 0,
             waited: None,
         },
-        SELF_EXTRA_INFO,
+        self_mark(),
     )
 }
 
@@ -611,41 +700,48 @@ fn releases_of(bits: u8, phantom: bool) -> Vec<(HeldKey, usize)> {
     out
 }
 
-/// What of `batch` goes into `front` ([`HeldKey::window`]): a press typed
-/// in another window, or any press where `stale`, is dropped, and so are
-/// its repeats and release; a release whose press went out before stays,
-/// so no key stays down. Returns what goes and how many events were
-/// dropped.
+/// What of `batch` goes into `front` at `now`, when the caller's looks
+/// have found `secrets` password fields: a press is dropped where it was
+/// typed in another window than `front`, or in none known while one is
+/// ([`HeldKey::window`]), where a look found a password field since it was
+/// typed ([`HeldKey::secrets`]: it was typed for another field, and the
+/// password field may have the focus now), or where it waited for a window
+/// a replay reaches for [`OUTBOX_KEEP`] ([`HeldKey::waited`]). Its repeats
+/// and its release go with it, also in a later batch: `dropped` keeps the
+/// keys whose press was dropped until their release (a press of the key
+/// that goes out ends that). A release whose press went out stays, so no
+/// key stays down. Returns what goes and the marks of what was dropped.
 pub(crate) fn for_window(
     batch: Vec<(HeldKey, usize)>,
     front: Option<isize>,
-    stale: bool,
-) -> (Vec<(HeldKey, usize)>, usize) {
-    let mut dropped_presses: Vec<(u16, u32)> = Vec::new();
-    let mut dropped = 0;
+    secrets: u64,
+    now: Instant,
+    dropped: &mut Vec<(u16, u32)>,
+) -> (Vec<(HeldKey, usize)>, Vec<usize>) {
+    let mut gone = Vec::new();
     let mut out = Vec::with_capacity(batch.len());
     for (key, extra) in batch {
         let id = (key.vk, key.scan);
-        let foreign = stale || key.window.is_some_and(|w| Some(w) != front);
         if key.is_key_down {
-            if foreign {
-                if !dropped_presses.contains(&id) {
-                    dropped_presses.push(id);
+            let elsewhere = key.window != front
+                || key.secrets < secrets
+                || key.waited.is_some_and(|since| now - since >= OUTBOX_KEEP);
+            if elsewhere {
+                if !dropped.contains(&id) {
+                    dropped.push(id);
                 }
-                dropped += 1;
+                gone.push(extra);
                 continue;
             }
-            dropped_presses.retain(|d| *d != id);
-        } else if dropped_presses.contains(&id) {
-            if !key.is_key_down {
-                dropped_presses.retain(|d| *d != id);
-            }
-            dropped += 1;
+            dropped.retain(|d| *d != id);
+        } else if let Some(at) = dropped.iter().position(|d| *d == id) {
+            dropped.remove(at);
+            gone.push(extra);
             continue;
         }
         out.push((key, extra));
     }
-    (out, dropped)
+    (out, gone)
 }
 
 /// `batch` as it goes out when the system has the modifiers `now_down`
@@ -797,7 +893,7 @@ pub(crate) fn unsent_of(
     // it goes out whole next time.
     let undo = went
         .iter()
-        .filter(|(k, extra)| k.is_key_down && *extra == SELF_EXTRA_INFO && k.vk != MASK_VK)
+        .filter(|(k, extra)| k.is_key_down && *extra == self_mark() && k.vk != MASK_VK)
         .filter(|(k, _)| modifier_bit(k.vk).is_some())
         .map(|(k, _)| modifier_event(k.vk, false))
         .collect();
@@ -875,7 +971,7 @@ pub(crate) fn click_input(button: Key, x_button: u32) -> Option<INPUT> {
                 mouseData: data,
                 dwFlags: MOUSE_EVENT_FLAGS(flags.0),
                 time: 0,
-                dwExtraInfo: SELF_EXTRA_INFO,
+                dwExtraInfo: self_mark(),
             },
         },
     })
@@ -982,6 +1078,14 @@ impl SluiceControl for WinSluiceControl {
     fn gate(&self) -> Arc<SluiceGate> {
         Arc::clone(&self.0.shared.gate)
     }
+
+    fn take_dropped(&self) -> usize {
+        self.0.dropped.swap(0, Ordering::SeqCst)
+    }
+
+    fn set_own_mark(&self, mark: usize) {
+        self.0.own_mark.store(mark, Ordering::SeqCst);
+    }
 }
 
 /// The sluice's watcher: opens it after its hold time (the dead man's
@@ -1047,9 +1151,5 @@ pub(crate) fn run_watcher(sluice: WinSluiceArc, running: Arc<AtomicBool>) {
     }
     let out = s.forget();
     drop(s);
-    sluice.let_out(
-        out.into_iter()
-            .map(|r| (key_of(r), SELF_EXTRA_INFO))
-            .collect(),
-    );
+    sluice.let_out(out.into_iter().map(|r| (key_of(r), self_mark())).collect());
 }
