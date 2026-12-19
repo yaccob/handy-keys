@@ -372,6 +372,19 @@ impl<E> SluiceOutcome<E> {
     }
 }
 
+/// What becomes of a tapped tap-through press ([`Sluice::on_tapped`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Tapped<E> {
+    /// Held like a key typed now; its repeats and key-up to come are held
+    /// with it.
+    Held,
+    /// To the application now: `release` first, then `events`.
+    Out {
+        release: Vec<Replay<E>>,
+        events: Vec<E>,
+    },
+}
+
 /// Held events handed out by [`Sluice::open`] or [`Sluice::tick`] for
 /// posting outside the tap callback. Each event is marked with its `seq`;
 /// the last one's coming back through the tap ends the draining.
@@ -754,6 +767,22 @@ impl<E> Sluice<E> {
         }
         self.held_presses.insert(key_id);
         hold(self, copy())
+    }
+
+    /// A tap-through press that turned out a tap: its key-down and the
+    /// autorepeats held back with it, of the given [`KeyKind`]. It is a key
+    /// the person typed, so the sluice treats it as one typed now.
+    pub(crate) fn on_tapped(
+        &mut self,
+        _key_id: u32,
+        _kind: KeyKind,
+        events: Vec<E>,
+        _now: Instant,
+    ) -> Tapped<E> {
+        Tapped::Out {
+            release: Vec::new(),
+            events,
+        }
     }
 
     /// A mouse button went down. Returns what to post through the tap ahead
@@ -1803,5 +1832,121 @@ mod tests {
             },
         );
         assert_eq!(sent, vec![1, 2, 3, 4], "in the order put in");
+    }
+
+    /// A tap-through press tapped while keys are held: a key the person
+    /// typed, held in the order typed with its key-up behind it.
+    #[test]
+    fn a_tapped_press_waits_in_a_closed_sluice_behind_what_was_typed_before() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        key(&mut s, 1, Up, "a^", now);
+        assert_eq!(
+            s.on_tapped(2, KeyKind::Plain, vec!["sp"], now),
+            Tapped::Held
+        );
+        assert_eq!(key(&mut s, 2, Up, "sp^", now).verdict, Verdict::Hold);
+        key(&mut s, 3, Down, "b", now);
+        assert_eq!(
+            plain(s.open(Release::Replay, now)),
+            vec![
+                Replay::Down("a"),
+                Replay::Up("a^"),
+                Replay::Down("sp"),
+                Replay::Up("sp^"),
+                Replay::Down("b"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tapped_press_with_its_repeats_waits_as_presses_of_their_own() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        assert_eq!(
+            s.on_tapped(2, KeyKind::Plain, vec!["sp", "sp+"], now),
+            Tapped::Held
+        );
+        assert_eq!(key(&mut s, 2, Repeat, "sp++", now).verdict, Verdict::Hold);
+        assert_eq!(
+            plain(s.open(Release::Replay, now)),
+            vec![
+                Replay::Down("sp"),
+                Replay::RepeatAsPress("sp+"),
+                Replay::RepeatAsPress("sp++"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tapped_press_waits_while_the_sluice_drains() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        assert_eq!(s.open(Release::Replay, now).len(), 1);
+        assert_eq!(
+            s.on_tapped(2, KeyKind::Plain, vec!["sp"], now),
+            Tapped::Held
+        );
+        assert_eq!(s.state(), SluiceState::Draining { held: 1 });
+    }
+
+    #[test]
+    fn a_tapped_command_follows_the_rule_for_commands() {
+        let now = t0();
+        let mut s = Sluice::new(SluiceConfig {
+            commands: Interrupt::Hold,
+            ..SluiceConfig::default()
+        });
+        s.close(now);
+        assert_eq!(
+            s.on_tapped(2, KeyKind::Command, vec!["^sp"], now),
+            Tapped::Held
+        );
+        let mut s = sluice();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        assert_eq!(
+            s.on_tapped(2, KeyKind::Command, vec!["^sp"], now),
+            Tapped::Out {
+                release: Vec::new(),
+                events: vec!["^sp"]
+            }
+        );
+        assert_eq!(s.state(), SluiceState::Closed { held: 1 });
+    }
+
+    #[test]
+    fn a_tapped_release_key_lets_everything_out_ahead_of_it() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        assert_eq!(
+            s.on_tapped(9, KeyKind::Release, vec!["esc"], now),
+            Tapped::Out {
+                release: vec![Replay::Down("a")],
+                events: vec!["esc"]
+            }
+        );
+        assert_eq!(s.state(), SluiceState::Open);
+    }
+
+    #[test]
+    fn an_open_sluice_lets_a_tapped_press_out_at_once() {
+        let mut s = sluice();
+        let now = t0();
+        assert_eq!(
+            s.on_tapped(2, KeyKind::Plain, vec!["sp", "sp+"], now),
+            Tapped::Out {
+                release: Vec::new(),
+                events: vec!["sp", "sp+"]
+            }
+        );
+        assert_eq!(key(&mut s, 2, Up, "sp^", now).verdict, Verdict::Untouched);
     }
 }

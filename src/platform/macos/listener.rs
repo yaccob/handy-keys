@@ -3766,6 +3766,137 @@ mod tap_through_tests {
         (rig, shared)
     }
 
+    /// A rig whose tap-through hotkey is Space, with a sluice closed
+    /// unless `open`: a hold key on Space while a dictation is processed.
+    fn sluiced_space(open: bool) -> (Rig, MacSluice) {
+        let mut rig = Rig::new("Space", &[]);
+        let shared: MacSluice = Arc::new(SluiceShared::new());
+        if !open {
+            shared.state.lock().unwrap().close(Instant::now());
+        }
+        rig.ctx.sluice = Some(Arc::clone(&shared));
+        (rig, shared)
+    }
+
+    /// What the sluice holds, posted as its opening would post it.
+    fn let_out(rig: &Rig, shared: &MacSluice) -> Vec<Posted> {
+        let out = shared.state.lock().unwrap().forget();
+        rig.ctx.post_replays(std::ptr::null_mut(), out);
+        posted()
+    }
+
+    #[test]
+    fn a_space_tapped_while_the_sluice_holds_waits_behind_what_was_typed() {
+        let (rig, shared) = sluiced_space(false);
+        assert!(rig.key(VK_A, Down, 0), "A is held");
+        assert!(rig.key(VK_A, Up, 10));
+        assert!(rig.key(VK_SPACE, Down, 100), "Space is held back");
+        assert!(rig.key(VK_SPACE, Up, 150), "its key-up waits with it");
+        assert_eq!(rig.phases(), vec![TapPhase::Pressed, TapPhase::Tapped]);
+        assert_eq!(posted(), vec![], "nothing reached the application yet");
+        assert_eq!(
+            shared.state.lock().unwrap().state(),
+            SluiceState::Closed { held: 4 }
+        );
+        assert_eq!(
+            let_out(&rig, &shared),
+            vec![
+                (VK_A, true, false, true),
+                (VK_A, false, false, true),
+                (VK_SPACE, true, false, true),
+                (VK_SPACE, false, false, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_space_cut_short_by_a_letter_while_the_sluice_holds_keeps_its_place() {
+        let (rig, shared) = sluiced_space(false);
+        assert!(rig.key(VK_SPACE, Down, 0));
+        assert!(rig.key(VK_A, Down, 50), "A goes down: Space was a tap");
+        assert!(rig.key(VK_SPACE, Up, 80));
+        assert!(rig.key(VK_A, Up, 90));
+        assert_eq!(posted(), vec![]);
+        assert_eq!(
+            let_out(&rig, &shared),
+            vec![
+                (VK_SPACE, true, false, true),
+                (VK_A, true, false, true),
+                (VK_SPACE, false, false, true),
+                (VK_A, false, false, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_space_tapped_with_its_repeats_while_the_sluice_holds_types_each() {
+        let (rig, shared) = sluiced_space(false);
+        assert!(rig.key(VK_SPACE, Down, 0));
+        assert!(rig.key(VK_SPACE, Repeat, 225));
+        assert!(rig.key(VK_SPACE, Up, 240));
+        assert_eq!(posted(), vec![]);
+        assert_eq!(
+            let_out(&rig, &shared),
+            vec![
+                (VK_SPACE, true, false, true),
+                (VK_SPACE, false, false, true),
+                (VK_SPACE, true, false, true),
+                (VK_SPACE, false, false, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_space_held_while_the_sluice_holds_is_the_hotkeys_and_holds_nothing() {
+        let (rig, shared) = sluiced_space(false);
+        assert!(rig.key(VK_SPACE, Down, 0));
+        rig.hold_time_passes();
+        assert!(rig.key(VK_SPACE, Up, 900));
+        assert_eq!(
+            rig.phases(),
+            vec![TapPhase::Pressed, TapPhase::Held, TapPhase::Released]
+        );
+        assert_eq!(posted(), vec![]);
+        assert_eq!(
+            shared.state.lock().unwrap().state(),
+            SluiceState::Closed { held: 0 }
+        );
+    }
+
+    #[test]
+    fn a_space_tapped_while_the_sluice_is_open_goes_out_at_once() {
+        let (rig, shared) = sluiced_space(true);
+        assert!(rig.key(VK_SPACE, Down, 0));
+        assert!(rig.key(VK_SPACE, Up, 50), "its key-up follows as a copy");
+        assert_eq!(
+            posted(),
+            vec![
+                (VK_SPACE, true, false, true),
+                (VK_SPACE, false, false, true),
+            ]
+        );
+        assert_eq!(shared.state.lock().unwrap().state(), SluiceState::Open);
+    }
+
+    #[test]
+    fn a_tap_disabled_while_a_space_is_held_back_keeps_the_typed_order() {
+        let (rig, _shared) = sluiced_space(false);
+        assert!(rig.key(VK_A, Down, 0));
+        assert!(rig.key(VK_SPACE, Down, 100));
+        rig.send(
+            CGEventType::TapDisabledByTimeout,
+            0,
+            false,
+            CGEventFlags::empty(),
+            120,
+        );
+        assert_eq!(
+            posted(),
+            vec![(VK_A, true, false, true), (VK_SPACE, true, false, true)],
+            "A first, as typed"
+        );
+    }
+
     #[test]
     fn a_closed_sluice_swallows_letters_and_escape_lets_them_out_first() {
         let (rig, shared) = sluiced(&[], false);
