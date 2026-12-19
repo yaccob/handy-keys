@@ -25,18 +25,30 @@
 //!   outbox's locks; so nothing is sent while either is held
 //!   ([`Outbox::flush`]), and the hook itself only ever waits for those
 //!   short locks.
-//! - **Each key with its modifiers:** a held key carries the modifiers the
-//!   system had down when it was typed ([`HeldKey::mods`]); where they
-//!   differ when it goes out (a Shift pressed before the sluice closed and
-//!   let go of since), the missing ones are pressed around it and the extra
-//!   ones lifted ([`with_modifiers`]).
+//! - **Each key with its modifiers, never one more:** a held key carries
+//!   the Shift the system had down when it was typed and the modifiers the
+//!   sluice held for it ([`HeldKey::mods`]); where they differ when it goes
+//!   out (a Shift pressed before the sluice closed and let go of since),
+//!   the missing ones are pressed around it and the extra ones lifted
+//!   ([`with_modifiers`]). A Ctrl, Alt or Win the person didn't press with
+//!   that key is never pressed: a key typed while one of them is down for
+//!   the system and not held by the sluice isn't held at all, it goes on as
+//!   typed; a modifier lifted around a key is pressed again only where it
+//!   is a Shift; the system's modifiers are read again at every key
+//!   ([`WinSluice::sys_mods`]) and when a batch goes out, and DanyWhere's
+//!   own paste (Enigo's mark) counts for neither ([`WinSluice::own_mods`]).
 //! - **Win and the shell:** Win and every key typed with it are the
 //!   shell's: what is held goes out first, and they pass as typed, since an
 //!   injected Win+L doesn't lock the screen ([`KeyKind::Shell`]).
-//! - **Other programs' keys:** a key another program injected (a remapping
-//!   tool, an on-screen keyboard) is typed like any other; only the
-//!   caller's own events pass ([`is_own_injection`]).
+//! - **Other programs' keys:** a key another program injected (a password
+//!   manager's auto-type, a remapping tool, an on-screen keyboard) is never
+//!   held: it goes on at once, as without the sluice, ahead of what is held.
+//!   The caller's own events pass too ([`is_own_injection`]).
+//! - **What `SendInput` refused** (another desktop came between the look and
+//!   the send) waits first in line for the next send; a modifier pressed
+//!   for a key that didn't go is let go of again.
 
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
@@ -50,7 +62,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 use super::keycode::is_altgr_phantom_ctrl;
 use super::listener::{
-    front_rights, front_window, on_input_desktop, refuses_our_messages, HeldKey, REPLAY_EXTRA_INFO,
+    async_key_down, front_rights, front_window, on_input_desktop, refuses_our_messages, HeldKey,
+    REPLAY_EXTRA_INFO,
 };
 use crate::platform::state::replay_reaches;
 use crate::sluice::{
@@ -108,6 +121,23 @@ pub(crate) fn modifier_bit(vk: u16) -> Option<u8> {
     MODIFIER_VKS.iter().position(|m| *m == vk).map(|i| 1u8 << i)
 }
 
+/// The bits of both Shift keys: the only modifiers the sluice adds to a key
+/// from the system's state, and presses again after lifting.
+pub(crate) const SHIFT_BITS: u8 = 0b0000_0011;
+
+/// The modifiers the system has down now, by the async key state, without
+/// AltGr's phantom Left Ctrl (Left Ctrl reads as up while Right Alt is
+/// down: in doubt, no Ctrl).
+pub(crate) fn modifiers_down_now() -> u8 {
+    let right_alt = async_key_down(0xA5);
+    MODIFIER_VKS
+        .iter()
+        .filter(|vk| !(right_alt && **vk == 0xA2))
+        .filter(|vk| async_key_down(**vk))
+        .filter_map(|vk| modifier_bit(*vk))
+        .fold(0u8, |all, bit| all | bit)
+}
+
 /// Whether a modifier's key is an extended one (the right Ctrl and Alt,
 /// both Win keys).
 fn modifier_extended(vk: u16) -> bool {
@@ -120,7 +150,10 @@ pub(crate) fn lock_screen() {
     use windows::Win32::System::Shutdown::LockWorkStation;
     // SAFETY: no arguments; it fails where locking is switched off.
     if unsafe { LockWorkStation() }.is_err() {
-        eprintln!("handy-keys: the screen couldn't be locked");
+        let _ = writeln!(
+            std::io::stderr(),
+            "handy-keys: the screen couldn't be locked"
+        );
     }
 }
 
@@ -162,10 +195,14 @@ pub(crate) struct WinSluice {
     pub outbox: Outbox<(HeldKey, usize)>,
     /// How to look at the window in front; the system's, or a test's.
     pub looks: Looks,
-    /// The modifier keys the system has down now, as the hook saw them pass
-    /// ([`modifier_bit`]): what a held key's [`HeldKey::mods`] is compared
-    /// with when it goes out.
+    /// The modifier keys the system has down now and the caller's paste
+    /// didn't press ([`modifier_bit`]), as the hook saw them pass and read
+    /// again from the system at every key: whether a key typed now is held
+    /// at all, and which Shift it carries ([`HeldKey::mods`]).
     pub sys_mods: AtomicU8,
+    /// The modifier keys the caller's own paste has down (Enigo's mark):
+    /// never a key's, never pressed or lifted around one.
+    pub own_mods: AtomicU8,
 }
 
 /// Whether the hook may hold a fresh press for the window in front.
@@ -210,6 +247,7 @@ impl WinSluice {
             outbox: Outbox::default(),
             looks,
             sys_mods: AtomicU8::new(0),
+            own_mods: AtomicU8::new(0),
         })
     }
 
@@ -229,6 +267,10 @@ impl WinSluice {
     pub(crate) fn let_out(&self, events: Vec<(HeldKey, usize)>) {
         self.outbox.push(events);
         self.flush();
+        if self.outbox.waiting() > 0 {
+            // The watcher tries again soon, not only at its next second.
+            self.shared.wake.notify_all();
+        }
     }
 
     /// Lets out what the sluice handed out, each with its number. Never
@@ -250,17 +292,36 @@ impl WinSluice {
     }
 
     /// Sends what waits where a replay reaches the window in front, each
-    /// key with the modifiers it was typed with ([`with_modifiers`]).
+    /// key with the modifiers it was typed with ([`with_modifiers`], by the
+    /// modifiers the system has down as it goes out). What the system
+    /// refused waits first in line ([`unsent_of`]).
     pub(crate) fn flush(&self) {
         let looks = self.looks;
         self.outbox.flush(
             || (looks.reaches)((looks.front)()),
             |batch| {
-                let now_down = self.sys_mods.load(Ordering::SeqCst);
-                let _ = (looks.send)(&with_modifiers(batch, now_down));
-                Vec::new()
+                let now_down = modifiers_down_now() & !self.own_mods.load(Ordering::SeqCst);
+                let traced = with_modifiers_traced(&batch, now_down);
+                let events: Vec<(HeldKey, usize)> = traced.iter().map(|(e, _)| *e).collect();
+                let sent = (looks.send)(&events);
+                let (undo, unsent) = unsent_of(&batch, &traced, sent);
+                if !undo.is_empty() {
+                    let _ = (looks.send)(&undo);
+                }
+                unsent
             },
         );
+    }
+
+    /// The caller's paste moved one of its modifiers ([`WinSluice::own_mods`]).
+    pub(crate) fn note_own_modifier(&self, vk: u16, down: bool) {
+        if let Some(bit) = modifier_bit(vk) {
+            if down {
+                self.own_mods.fetch_or(bit, Ordering::SeqCst);
+            } else {
+                self.own_mods.fetch_and(!bit, Ordering::SeqCst);
+            }
+        }
     }
 
     /// The hook saw a modifier event reach the system.
@@ -388,17 +449,34 @@ fn modifier_event(vk: u16, down: bool) -> (HeldKey, usize) {
 /// `batch` as it goes out when the system has the modifiers `now_down`
 /// down: each key-down that carries the modifiers it was typed with
 /// ([`HeldKey::mods`]) gets the missing ones pressed and the extra ones
-/// lifted around it, and they are put back right after it. Modifier events
-/// in the batch move the state along as they go out. A lifted Alt or Win
-/// gets a mask key first, so its release opens no menu.
+/// lifted around it; of those lifted only a Shift is pressed again after
+/// it, so a modifier the system may no longer have down is never pressed
+/// (a Ctrl, Alt or Win lifted stays up for the system until the person
+/// presses it again). Modifier events in the batch move the state along as
+/// they go out. A lifted Alt or Win gets a mask key first, so its release
+/// opens no menu.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn with_modifiers(batch: Vec<(HeldKey, usize)>, now_down: u8) -> Vec<(HeldKey, usize)> {
+    with_modifiers_traced(&batch, now_down)
+        .into_iter()
+        .map(|(event, _)| event)
+        .collect()
+}
+
+/// What goes out of `batch` ([`with_modifiers`]), each event with the index
+/// in `batch` of the event it goes out for.
+pub(crate) fn with_modifiers_traced(
+    batch: &[(HeldKey, usize)],
+    now_down: u8,
+) -> Vec<((HeldKey, usize), usize)> {
     let mut running = now_down;
     let mut out = Vec::with_capacity(batch.len());
-    for (key, extra) in batch {
+    for (index, (key, extra)) in batch.iter().copied().enumerate() {
+        let mut push = |event: (HeldKey, usize)| out.push((event, index));
         // AltGr's phantom Ctrl comes and goes with its Right Alt: no
         // modifier of its own.
         if is_altgr_phantom_ctrl(key.vk, key.scan) {
-            out.push((key, extra));
+            push((key, extra));
             continue;
         }
         if let Some(bit) = modifier_bit(key.vk) {
@@ -407,15 +485,16 @@ pub(crate) fn with_modifiers(batch: Vec<(HeldKey, usize)>, now_down: u8) -> Vec<
             } else {
                 running &= !bit;
             }
-            out.push((key, extra));
+            push((key, extra));
             continue;
         }
         let Some(want) = key.mods.filter(|want| key.is_key_down && *want != running) else {
-            out.push((key, extra));
+            push((key, extra));
             continue;
         };
         let add = want & !running;
         let lift = running & !want;
+        let again = lift & SHIFT_BITS;
         let bits = |set: u8| {
             MODIFIER_VKS
                 .iter()
@@ -430,16 +509,62 @@ pub(crate) fn with_modifiers(batch: Vec<(HeldKey, usize)>, now_down: u8) -> Vec<
                 | modifier_bit(0x5B).unwrap_or(0)
                 | modifier_bit(0x5C).unwrap_or(0));
         if menu != 0 {
-            out.push(modifier_event(MASK_VK, true));
-            out.push(modifier_event(MASK_VK, false));
+            push(modifier_event(MASK_VK, true));
+            push(modifier_event(MASK_VK, false));
         }
-        out.extend(bits(lift).map(|vk| modifier_event(vk, false)));
-        out.extend(bits(add).map(|vk| modifier_event(vk, true)));
-        out.push((key, extra));
-        out.extend(bits(add).map(|vk| modifier_event(vk, false)));
-        out.extend(bits(lift).map(|vk| modifier_event(vk, true)));
+        bits(lift).for_each(|vk| push(modifier_event(vk, false)));
+        bits(add).for_each(|vk| push(modifier_event(vk, true)));
+        push((key, extra));
+        bits(add).for_each(|vk| push(modifier_event(vk, false)));
+        bits(again).for_each(|vk| push(modifier_event(vk, true)));
+        running = (running & !lift) | again;
     }
     out
+}
+
+/// Key events as they go out, each with its `dwExtraInfo`.
+pub(crate) type KeyEvents = Vec<(HeldKey, usize)>;
+
+/// Where the system took only the first `sent` events of what went out for
+/// `batch` (`traced`, [`with_modifiers_traced`]): the releases of the
+/// modifiers pressed for a key that didn't go, to send now, and what of
+/// `batch` waits first in line again: from the first event not wholly
+/// sent, or, where its key went and only its modifiers' releases didn't,
+/// those releases and what follows it.
+pub(crate) fn unsent_of(
+    batch: &[(HeldKey, usize)],
+    traced: &[((HeldKey, usize), usize)],
+    sent: usize,
+) -> (KeyEvents, KeyEvents) {
+    let Some(&(_, first)) = traced.get(sent) else {
+        return (Vec::new(), Vec::new());
+    };
+    let own = &batch[first];
+    let went: Vec<&(HeldKey, usize)> = traced[..sent]
+        .iter()
+        .filter(|(_, i)| *i == first)
+        .map(|(e, _)| e)
+        .collect();
+    let key_went = went.contains(&own);
+    if key_went {
+        // Only what follows its key is left of it: its modifiers' releases
+        // and presses again, which go out first next time.
+        let rest = traced[sent..]
+            .iter()
+            .filter(|(_, i)| *i == first)
+            .map(|(e, _)| *e);
+        let unsent = rest.chain(batch[first + 1..].iter().copied()).collect();
+        return (Vec::new(), unsent);
+    }
+    // Its key didn't go: a modifier pressed for it is let go of again, and
+    // it goes out whole next time.
+    let undo = went
+        .iter()
+        .filter(|(k, extra)| k.is_key_down && *extra == REPLAY_EXTRA_INFO && k.vk != MASK_VK)
+        .filter(|(k, _)| modifier_bit(k.vk).is_some())
+        .map(|(k, _)| modifier_event(k.vk, false))
+        .collect();
+    (undo, batch[first..].to_vec())
 }
 
 /// The inputs that send `keys`, each with its `dwExtraInfo`. A Unicode
@@ -484,7 +609,9 @@ fn send_keys(keys: &[(HeldKey, usize)]) -> usize {
     // SAFETY: the inputs are fully initialised keyboard inputs.
     let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
     if sent != inputs.len() as u32 {
-        eprintln!(
+        // Never a panic here (a closed stderr): the outbox's turn is held.
+        let _ = writeln!(
+            std::io::stderr(),
             "handy-keys: the sluice sent {sent} of {} key events",
             inputs.len()
         );
@@ -522,7 +649,10 @@ pub(crate) fn send_click(input: INPUT) {
     // SAFETY: a fully initialised mouse input.
     let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
     if sent != 1 {
-        eprintln!("handy-keys: the sluice couldn't send a click on");
+        let _ = writeln!(
+            std::io::stderr(),
+            "handy-keys: the sluice couldn't send a click on"
+        );
     }
 }
 

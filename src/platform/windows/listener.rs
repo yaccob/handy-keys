@@ -465,6 +465,30 @@ fn reconcile_modifiers(ctx: &mut HookContext) {
     if !ctx.current_modifiers.intersects(MENU_MODIFIERS) {
         ctx.menu_mask_sent = false;
     }
+    resync_sys_mods(ctx, None);
+}
+
+/// Reads again which modifiers the system has down for the sluice
+/// ([`WinSluice::sys_mods`]): the async key state, without AltGr's phantom
+/// Ctrl and without the caller's own paste's ([`WinSluice::own_mods`]). A
+/// release the hook never heard (another desktop, a window above) is so
+/// never taken for a modifier still down. Inside the hook the async state
+/// lacks only the event at hand, `except`: its own state says nothing of
+/// whether it is held, so its bit is left out until it reaches the system
+/// ([`WinSluice::note_modifier`]).
+fn resync_sys_mods(ctx: &HookContext, except: Option<u16>) {
+    let Some(sluice) = &ctx.sluice else {
+        return;
+    };
+    let read = [0xA0u16, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C]
+        .iter()
+        .filter(|vk| Some(**vk) != except)
+        .filter(|vk| !(ctx.altgr_phantom_ctrl && **vk == 0xA2))
+        .filter(|vk| async_key_down(**vk))
+        .filter_map(|vk| win_sluice::modifier_bit(*vk))
+        .fold(0u8, |all, bit| all | bit);
+    let own = sluice.own_mods.load(Ordering::SeqCst);
+    sluice.sys_mods.store(read & !own, Ordering::SeqCst);
 }
 
 /// Reconcile modifier state from the hook thread's message loop (used on
@@ -480,16 +504,6 @@ fn reconcile_modifiers_in_context() {
             ctx.sluiced_modifiers = Modifiers::empty();
             reconcile_modifiers(ctx);
             end_unheard_presses(ctx);
-            // The modifiers the system has down now: what the keyboard
-            // reads, since their releases went elsewhere.
-            if let Some(sluice) = &ctx.sluice {
-                let physical = [0xA0u16, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C]
-                    .iter()
-                    .filter(|vk| ended_key_held(**vk))
-                    .filter_map(|vk| win_sluice::modifier_bit(*vk))
-                    .fold(0u8, |all, bit| all | bit);
-                sluice.sys_mods.store(physical, Ordering::SeqCst);
-            }
             ctx.desktop_away = true;
         }
     });
@@ -511,6 +525,14 @@ fn end_unheard_presses(ctx: &mut HookContext) {
     // them, and a key must not come out down without its release.
     if let Some(mut state) = ctx.sluice.as_ref().and_then(|s| s.lock()) {
         state.end_held_presses(up_of);
+    }
+    // And what waits in the outbox for a window a replay reaches.
+    if let Some(sluice) = &ctx.sluice {
+        sluice.outbox.end_presses(
+            |(k, _)| (k.vk, k.scan),
+            |(k, _)| k.is_key_down,
+            |(k, _)| (up_of(k), REPLAY_EXTRA_INFO),
+        );
     }
     ctx.sluiced_modifiers = Modifiers::empty();
     // Their releases may never be heard either: the next press of a
@@ -573,7 +595,6 @@ pub(super) mod fakes {
     thread_local! {
         pub(crate) static ASYNC_DOWN: RefCell<HashSet<u16>> = RefCell::new(HashSet::new());
         pub(crate) static HEARING: Cell<Option<Hearing>> = const { Cell::new(None) };
-        #[allow(dead_code)]
         pub(crate) static OUR_WINDOWS: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
     }
 
@@ -599,7 +620,13 @@ const HEARING_LOOK_EVERY: Duration = Duration::from_millis(100);
 fn look_at_hearing() {
     HOOK_CONTEXT.with(|cell| {
         if let Some(ctx) = cell.borrow_mut().as_mut() {
-            if !ctx.reported.any() && !ctx.desktop_away && ctx.ended.is_empty() {
+            // A modifier down counts too: no key reports it, and its
+            // release may go where the hook doesn't hear it.
+            if !ctx.reported.any()
+                && !ctx.desktop_away
+                && ctx.ended.is_empty()
+                && ctx.down_mods.is_empty()
+            {
                 return;
             }
             let heard_in = ctx.heard_in;
@@ -1159,11 +1186,16 @@ unsafe fn watch_focus() -> Vec<windows::Win32::UI::Accessibility::HWINEVENTHOOK>
 }
 
 /// The focus moved, or another window came to the front: nothing new is
-/// held until the caller's next look at the field with the focus.
+/// held until the caller's next look at the field with the focus, and
+/// what is held keeps waiting ([`SluiceGate::shut`]): the application may
+/// have moved the focus itself, into a password field say, and what was
+/// typed for the field before goes nowhere else. Only the window in front
+/// counts, and none of this process's (its WebView2's windows are other
+/// processes' children of ours, [`focus_counts`]).
 unsafe extern "system" fn focus_moved(
     _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
     _event: u32,
-    _window: windows::Win32::Foundation::HWND,
+    window: windows::Win32::Foundation::HWND,
     _object: i32,
     _child: i32,
     _thread: u32,
@@ -1172,10 +1204,55 @@ unsafe extern "system" fn focus_moved(
     HOOK_CONTEXT.with(|cell| {
         if let Ok(ctx) = cell.try_borrow() {
             if let Some(sluice) = ctx.as_ref().and_then(|ctx| ctx.sluice.as_ref()) {
-                sluice.shared.gate.expire();
+                if focus_counts(window.0 as isize, (sluice.looks.front)()) {
+                    sluice.shared.gate.shut();
+                }
             }
         }
     });
+}
+
+/// Whether a focus event of `window` speaks of the window in front:
+/// its top-level window is `front` and none of this process's.
+fn focus_counts(window: isize, front: Option<isize>) -> bool {
+    if window == 0 {
+        return false;
+    }
+    let root = root_of(window);
+    Some(root) == front && !is_ours(root)
+}
+
+/// The top-level window of `window`.
+#[cfg(not(test))]
+fn root_of(window: isize) -> isize {
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+    // SAFETY: a query on a window handle; a stale one gives none.
+    let root = unsafe { GetAncestor(HWND(window as *mut std::ffi::c_void), GA_ROOT) };
+    if root.0.is_null() {
+        window
+    } else {
+        root.0 as isize
+    }
+}
+
+#[cfg(test)]
+fn root_of(window: isize) -> isize {
+    window
+}
+
+/// Whether a top-level window is this process's.
+#[cfg(not(test))]
+fn is_ours(window: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let mut pid = 0u32;
+    // SAFETY: a query on a window handle into a local.
+    unsafe { GetWindowThreadProcessId(HWND(window as *mut std::ffi::c_void), Some(&mut pid)) };
+    pid != 0 && pid == std::process::id()
+}
+
+#[cfg(test)]
+fn is_ours(window: isize) -> bool {
+    fakes::OUR_WINDOWS.with(|w| w.borrow().contains(&window))
 }
 
 /// Low-level keyboard hook callback
@@ -1213,6 +1290,13 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             // such; another program's (a remapping tool, an on-screen
             // keyboard) are typed keys, held in order with the others.
             let own_injection = injected && win_sluice::is_own_injection(kb_struct.dwExtraInfo);
+            let injection = if !injected {
+                Injection::Typed
+            } else if own_injection {
+                Injection::Own
+            } else {
+                Injection::Foreign
+            };
 
             // What the sluice let out from outside the hook: never judged
             // again; the last of a replay ends its draining.
@@ -1252,8 +1336,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 // The sluice holds it with its Right Alt, in order, so the
                 // two come out as AltGr together.
                 let part = press_part(&mut ctx.down_mods, PHANTOM_DOWN, is_key_down);
-                should_block =
-                    sluice_key(ctx, PHANTOM_CTRL_ID, part, None, this_key, own_injection);
+                should_block = sluice_key(ctx, PHANTOM_CTRL_ID, part, None, this_key, injection);
                 return;
             }
 
@@ -1297,9 +1380,10 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 // holds them in order with the keys, or a held key would
                 // come out without its Shift.
                 let part = press_part(&mut ctx.down_mods, vk_code, is_key_down);
+                resync_sys_mods(ctx, Some(vk_code));
                 if !should_block && flushed.is_none() {
                     should_block =
-                        sluice_key(ctx, u32::from(vk_code), part, None, this_key, own_injection);
+                        sluice_key(ctx, u32::from(vk_code), part, None, this_key, injection);
                     if should_block && is_key_down {
                         ctx.sluiced_modifiers |= modifier;
                     }
@@ -1409,7 +1493,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                             part,
                             Some(key),
                             this_key,
-                            own_injection,
+                            injection,
                         );
                     }
                     if current == Current::Undecided {
@@ -1424,7 +1508,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                                 part,
                                 Some(key),
                                 this_key,
-                                own_injection,
+                                injection,
                             );
                         }
                     }
@@ -1449,7 +1533,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                     // sluice holds it all the same, so it keeps its place.
                     let part = press_part(&mut ctx.down_keys, vk_code, is_key_down);
                     should_block =
-                        sluice_key(ctx, u32::from(vk_code), part, None, this_key, own_injection);
+                        sluice_key(ctx, u32::from(vk_code), part, None, this_key, injection);
                 }
             }
         }
@@ -1482,7 +1566,8 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
 
 /// What follows a key event for the sluice once the hook's borrow is over:
 /// a modifier event that reaches the system moves the system's modifiers
-/// along ([`WinSluice::note_modifier`]), whoever sent it, and a Win+L the
+/// along ([`WinSluice::note_modifier`]), whoever sent it but the caller's
+/// own paste ([`WinSluice::note_own_modifier`]), and a Win+L the
 /// sluice kept from the system locks the screen.
 unsafe fn after_sluice(wparam: WPARAM, lparam: LPARAM, blocked: bool) {
     let kb_struct = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
@@ -1495,7 +1580,13 @@ unsafe fn after_sluice(wparam: WPARAM, lparam: LPARAM, blocked: bool) {
     if let Some(sluice) = sluice {
         if !blocked && !is_altgr_phantom_ctrl(vk, kb_struct.scanCode) {
             let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-            sluice.note_modifier(vk, down);
+            let injected = (kb_struct.flags.0 & LLKHF_INJECTED.0) != 0;
+            if injected && kb_struct.dwExtraInfo == win_sluice::ENIGO_MARK {
+                // The caller's paste: never a key's modifier.
+                sluice.note_own_modifier(vk, down);
+            } else {
+                sluice.note_modifier(vk, down);
+            }
         }
     }
     if lock {
@@ -1519,10 +1610,16 @@ fn sluice_tap(ctx: &mut HookContext, events: &[HeldKey], follow: Option<HeldKey>
         return false;
     }
     let now = Instant::now();
-    let held = sluice.may_hold(&mut ctx.reach_seen, now) == MayHold::Yes;
+    let mods = key_mods(&sluice, &state);
+    // Win, or a key with it, after the tap: the shell's, as anywhere.
+    let shell = follow.is_some_and(|f| {
+        f.is_key_down
+            && (matches!(f.vk, 0x5B | 0x5C) || ctx.current_modifiers.intersects(Modifiers::CMD))
+    });
+    let held =
+        !shell && mods.is_some() && sluice.may_hold(&mut ctx.reach_seen, now) == MayHold::Yes;
     let all = events.iter().copied().chain(follow);
     if held {
-        let mods = Some(system_mods(&sluice, &state));
         for event in all {
             let part = if event.is_key_down {
                 PressPart::Down
@@ -1547,21 +1644,45 @@ fn sluice_tap(ctx: &mut HookContext, events: &[HeldKey], follow: Option<HeldKey>
         ctx.sluice_out
             .extend(ahead.into_iter().map(|r| (key_of(r), REPLAY_EXTRA_INFO)));
         ctx.sluice_out.extend(all.map(|e| (e, REPLAY_EXTRA_INFO)));
+        if follow.is_some_and(|f| f.is_key_down && matches!(f.vk, 0x5B | 0x5C)) {
+            ctx.win_copied = true;
+        }
     }
     drop(state);
     sluice.shared.wake.notify_all();
     true
 }
 
-/// The modifiers the system has down for a key typed now: those that
-/// reached it, and those the sluice holds (which reach it ahead of the key).
-fn system_mods(sluice: &WinSluice, state: &crate::sluice::Sluice<HeldKey>) -> u8 {
+/// The modifiers a key typed now carries when it goes out
+/// ([`HeldKey::mods`]): those the sluice holds (which reach the system
+/// ahead of it) and the Shift the system has down. `None` where the system
+/// has a Ctrl, Alt or Win down that the sluice doesn't hold: such a key is
+/// never held, it goes on as typed, so no replay ever presses a Ctrl, Alt
+/// or Win the person didn't press with it.
+fn key_mods(sluice: &WinSluice, state: &crate::sluice::Sluice<HeldKey>) -> Option<u8> {
     let held = [0xA0u16, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C]
         .iter()
         .filter(|vk| state.holds_press(u32::from(**vk)))
         .filter_map(|vk| win_sluice::modifier_bit(*vk))
         .fold(0u8, |all, bit| all | bit);
-    sluice.sys_mods.load(Ordering::SeqCst) | held
+    let system = sluice.sys_mods.load(Ordering::SeqCst) & !held;
+    if system & !win_sluice::SHIFT_BITS != 0 {
+        return None;
+    }
+    Some(system | held)
+}
+
+/// Whether a key event was typed, or injected by the caller or by
+/// another program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Injection {
+    Typed,
+    /// The caller's own (Enigo's mark, a replay): passes unless the
+    /// sluice's config holds the caller's events.
+    Own,
+    /// Another program's (a password manager's auto-type, a remapping
+    /// tool, an on-screen keyboard): never held.
+    Foreign,
 }
 
 /// The phantom Ctrl's own entry among [`HookContext::down_mods`].
@@ -1595,11 +1716,14 @@ fn sluice_key(
     part: PressPart,
     key: Option<Key>,
     this_key: HeldKey,
-    injected: bool,
+    injection: Injection,
 ) -> bool {
     let Some(sluice) = ctx.sluice.clone() else {
         return false;
     };
+    if injection == Injection::Foreign {
+        return false;
+    }
     // A key-up or repeat of a press that still waits in the outbox (its
     // window wasn't reachable) follows it there, so it never goes out down
     // without its release.
@@ -1616,15 +1740,13 @@ fn sluice_key(
     let Some(mut state) = sluice.lock() else {
         return false;
     };
-    if !state.is_holding() || (injected && !state.config().hold_own_events) {
+    if !state.is_holding() || (injection == Injection::Own && !state.config().hold_own_events) {
         return false;
     }
     let now = Instant::now();
     let mut kind = kind_of(&sluice.shared, part, ctx.current_modifiers, key);
-    let this_key = HeldKey {
-        mods: Some(system_mods(&sluice, &state)),
-        ..this_key
-    };
+    let mods = key_mods(&sluice, &state);
+    let this_key = HeldKey { mods, ..this_key };
     // Win+L after a Win the sluice sent as a copy: the system's Win is an
     // injected one, with which L wouldn't lock. L goes nowhere and the
     // screen is locked as Win+L would have.
@@ -1641,6 +1763,9 @@ fn sluice_key(
     }
     if part == PressPart::Down && matches!(kind, KeyKind::Plain | KeyKind::Command) {
         match sluice.may_hold(&mut ctx.reach_seen, now) {
+            // A Ctrl, Alt or Win down for the system that the sluice
+            // doesn't hold: the key goes on as typed, behind what is held.
+            MayHold::Yes if mods.is_none() => kind = KeyKind::Switch,
             MayHold::Yes => {}
             // No replay reaches the window in front: what is typed goes to
             // it as typed, and what is held waits for a window it reaches.
@@ -1651,7 +1776,7 @@ fn sluice_key(
                 // the sluice holds among them), and what is held keeps
                 // waiting for the text.
                 drop(state);
-                if this_key.mods == Some(sluice.sys_mods.load(Ordering::SeqCst)) {
+                if mods.is_none() || mods == Some(sluice.sys_mods.load(Ordering::SeqCst)) {
                     return false;
                 }
                 ctx.sluice_out.push((this_key, REPLAY_EXTRA_INFO));

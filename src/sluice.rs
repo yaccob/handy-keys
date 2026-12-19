@@ -916,26 +916,48 @@ impl<T> Outbox<T> {
 
     /// Sends what waits, in order, where `reaches` says a replay reaches
     /// the window in front now; `send` is called with no lock held and
-    /// returns what of its batch it couldn't send. Returns at once where
-    /// another thread sends: that one sends these too.
+    /// returns what of its batch it couldn't send, which waits first in
+    /// line for the next flush. Returns at once where another thread
+    /// sends: that one sends these too, since a sender looks once more
+    /// after it let go of its turn. A panic in `send` loses nothing: the
+    /// batch leaves the line only once `send` returned, and the turn of a
+    /// sender that panicked is taken over.
     pub(crate) fn flush(
         &self,
         mut reaches: impl FnMut() -> bool,
         mut send: impl FnMut(Vec<T>) -> Vec<T>,
-    ) {
+    ) where
+        T: Clone,
+    {
         loop {
-            let Ok(sending) = self.sending.try_lock() else {
-                return;
+            let sending = match self.sending.try_lock() {
+                Ok(turn) => turn,
+                Err(std::sync::TryLockError::Poisoned(turn)) => turn.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
             };
-            if self.queue().is_empty() || !reaches() {
+            let batch = self.queue().clone();
+            if batch.is_empty() {
+                drop(sending);
+                // What came in while this sender held the turn: its
+                // sender found the turn taken and left it to this one.
+                if self.queue().is_empty() {
+                    return;
+                }
+                continue;
+            }
+            if !reaches() {
                 return;
             }
-            let batch = std::mem::take(&mut *self.queue());
-            let _unsent = send(batch);
+            let taken = batch.len();
+            let unsent = send(batch);
+            let refused = !unsent.is_empty();
+            {
+                let mut queue = self.queue();
+                queue.drain(..taken);
+                queue.splice(0..0, unsent);
+            }
             drop(sending);
-            // What came in while this sender held the turn and found it
-            // taken is this sender's to send.
-            if self.queue().is_empty() {
+            if refused || self.queue().is_empty() {
                 return;
             }
         }
@@ -948,7 +970,9 @@ impl<T> Outbox<T> {
         events: Vec<T>,
         reaches: impl FnMut() -> bool,
         send: impl FnMut(Vec<T>) -> Vec<T>,
-    ) {
+    ) where
+        T: Clone,
+    {
         self.push(events);
         self.flush(reaches, send);
     }
@@ -956,6 +980,35 @@ impl<T> Outbox<T> {
     /// How many events wait.
     pub(crate) fn waiting(&self) -> usize {
         self.queue().len()
+    }
+
+    /// Every key whose last event waiting is a press gets its release
+    /// behind what waits (`id` names an event's key, `up` makes the
+    /// release of a press): the hook won't hear the release where it
+    /// waits for (another desktop, a window above), and no key may go out
+    /// down without it.
+    pub(crate) fn end_presses<K: Eq + std::hash::Hash>(
+        &self,
+        id: impl Fn(&T) -> K,
+        is_down: impl Fn(&T) -> bool,
+        up: impl Fn(&T) -> T,
+    ) {
+        let mut queue = self.queue();
+        let mut last: Vec<(K, usize)> = Vec::new();
+        for (i, event) in queue.iter().enumerate() {
+            let key = id(event);
+            match last.iter_mut().find(|(k, _)| *k == key) {
+                Some(entry) => entry.1 = i,
+                None => last.push((key, i)),
+            }
+        }
+        let mut ups: Vec<(usize, T)> = last
+            .into_iter()
+            .filter(|(_, i)| is_down(&queue[*i]))
+            .map(|(_, i)| (i, up(&queue[i])))
+            .collect();
+        ups.sort_by_key(|(i, _)| *i);
+        queue.extend(ups.into_iter().map(|(_, e)| e));
     }
 
     /// Whether the last event waiting that `is_of` names is one that
