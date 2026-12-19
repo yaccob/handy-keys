@@ -27,7 +27,7 @@ use crate::platform::state::{
 };
 use crate::sluice::{
     KeyKind, Numbered, Release, Replay, SluiceConfig, SluiceControl, SluiceShared, SluiceState,
-    Verdict,
+    Tapped, Verdict,
 };
 use crate::tap_through::{
     self, Current, Flushed, PressPart, TapConfig, TapPhase, TapReporter, TapShared,
@@ -873,6 +873,19 @@ fn read_event_time(ts: u64, now_ticks: u64, now_ns: u64, timebase: &MachTimebase
     }
 }
 
+/// What kind of key an event is, for the sluice.
+fn sl_kind(sl: &MacSluice, part: PressPart, modifiers: Modifiers, key: Option<Key>) -> KeyKind {
+    if key == Some(Key::Escape) {
+        KeyKind::Release
+    } else if part == PressPart::Down && sl.is_switch(modifiers, key) {
+        KeyKind::Switch
+    } else if modifiers.intersects(Modifiers::CMD | Modifiers::CTRL) {
+        KeyKind::Command
+    } else {
+        KeyKind::Plain
+    }
+}
+
 impl CallbackCtx {
     /// Whether a key-down of `key` with `modifiers` fires a hotkey this
     /// listener blocks or holds back.
@@ -1062,10 +1075,9 @@ impl CallbackCtx {
         if outcome.events.iter().any(|e| e.phase == TapPhase::Pressed) {
             tt.shared.wake.notify_all();
         }
-        let flushed = outcome.flush.is_some();
-        if let Some(f) = outcome.flush {
-            self.post_flushed(proxy, f);
-        }
+        let flushed = outcome
+            .flush
+            .is_some_and(|f| self.deliver_flushed(proxy, f));
         (flushed, outcome.current)
     }
 
@@ -1083,13 +1095,9 @@ impl CallbackCtx {
             (tt.report)(*e);
         }
         drop(state);
-        match outcome.flush {
-            Some(f) => {
-                self.post_flushed(proxy, f);
-                true
-            }
-            None => false,
-        }
+        outcome
+            .flush
+            .is_some_and(|f| self.deliver_flushed(proxy, f))
     }
 
     /// A modifier key went down or up: a held-back press goes out ahead of
@@ -1114,12 +1122,49 @@ impl CallbackCtx {
             (tt.report)(*e);
         }
         drop(state);
-        match outcome.flush {
-            Some(f) => {
-                self.post_flushed(proxy, f);
+        outcome
+            .flush
+            .is_some_and(|f| self.deliver_flushed(proxy, f))
+    }
+
+    /// A held-back press that turned out a tap is a key the person typed:
+    /// while the sluice holds keys it waits there in the order typed, as
+    /// any key typed now would ([`crate::sluice::Sluice::on_tapped`]), and
+    /// its repeats and key-up to come wait with it; else it goes out now.
+    /// Returns whether it was sent (then the event at hand must follow it).
+    fn deliver_flushed(&self, proxy: CGEventTapProxy, flushed: Flushed<Option<HeldEvent>>) -> bool {
+        let Some(sl) = &self.sluice else {
+            self.post_flushed(proxy, flushed.events);
+            return true;
+        };
+        let first = flushed.events.iter().flatten().next();
+        let own = first.is_some_and(|e| posted_by_this_process(&e.0));
+        let kind = first.map_or(KeyKind::Plain, |e| {
+            let mut modifiers = Modifiers::empty();
+            reconcile_modifiers(&mut modifiers, CGEvent::flags(Some(&e.0)));
+            let keycode = flushed.key_id as u16;
+            sl_kind(sl, PressPart::Down, modifiers, keycode_to_key(keycode))
+        });
+        let tapped = match sl.state.lock() {
+            // The caller's own events pass, unless it asks otherwise.
+            Ok(s) if own && !s.config().hold_own_events => Tapped::Out {
+                release: Vec::new(),
+                events: flushed.events,
+            },
+            Ok(mut s) => s.on_tapped(flushed.key_id, kind, flushed.events, Instant::now()),
+            Err(_) => Tapped::Out {
+                release: Vec::new(),
+                events: flushed.events,
+            },
+        };
+        sl.wake.notify_all();
+        match tapped {
+            Tapped::Held => false,
+            Tapped::Out { release, events } => {
+                self.post_replays(proxy, release);
+                self.post_flushed(proxy, events);
                 true
             }
-            None => false,
         }
     }
 
@@ -1132,8 +1177,8 @@ impl CallbackCtx {
     /// and macOS drops them: the user's check of 2026-12-06 held Space about
     /// a second and got 1 space instead of about 27, with every repeat
     /// delivered to TextEdit. Separate presses each type their character.
-    fn post_flushed(&self, proxy: CGEventTapProxy, flushed: Flushed<Option<HeldEvent>>) {
-        let held: Vec<HeldEvent> = flushed.events.into_iter().flatten().collect();
+    fn post_flushed(&self, proxy: CGEventTapProxy, events: Vec<Option<HeldEvent>>) {
+        let held: Vec<HeldEvent> = events.into_iter().flatten().collect();
         let last = held.len().saturating_sub(1);
         for (i, event) in held.iter().enumerate() {
             let down = &event.0;
@@ -1189,15 +1234,7 @@ impl CallbackCtx {
                 own.persons_flags(CGEvent::flags(Some(event))),
             )
         };
-        let kind = if key == Some(Key::Escape) {
-            KeyKind::Release
-        } else if part == PressPart::Down && sl.is_switch(modifiers, key) {
-            KeyKind::Switch
-        } else if modifiers.intersects(Modifiers::CMD | Modifiers::CTRL) {
-            KeyKind::Command
-        } else {
-            KeyKind::Plain
-        };
+        let kind = sl_kind(sl, part, modifiers, key);
         let out = s.on_key(u32::from(keycode), part, kind, Instant::now(), || {
             HeldEvent::copy(event).inspect(|held| CGEvent::set_flags(Some(&held.0), flags))
         });
@@ -1306,7 +1343,7 @@ unsafe extern "C-unwind" fn event_tap_callback(
                 outcome.flush
             });
             if let Some(flushed) = flushed {
-                ctx.post_flushed(proxy, flushed);
+                ctx.deliver_flushed(proxy, flushed);
             }
         }
         // The sluice lets everything out rather than lose it.
@@ -1465,7 +1502,14 @@ unsafe extern "C-unwind" fn event_tap_callback(
                 follows_flush = flushed;
                 should_block = match current {
                     Current::Block => true,
-                    Current::Pass => false,
+                    // A repeat of a tapped press stays with it: held
+                    // where the sluice holds it.
+                    Current::Pass => {
+                        let (hold, after) =
+                            ctx.sluice_key(proxy, cg_event, keycode, part, modifiers, key);
+                        follows_flush |= after;
+                        hold
+                    }
                     Current::Undecided => ctx.presses.borrow_mut().decide(
                         keycode,
                         phase,
@@ -1534,7 +1578,14 @@ unsafe extern "C-unwind" fn event_tap_callback(
                 follows_flush = flushed;
                 should_block = match current {
                     Current::Block => true,
-                    Current::Pass => false,
+                    // The key-up of a tapped press stays with it: held
+                    // where the sluice holds it.
+                    Current::Pass => {
+                        let (hold, after) =
+                            ctx.sluice_key(proxy, cg_event, keycode, PressPart::Up, modifiers, key);
+                        follows_flush |= after;
+                        hold
+                    }
                     // Block the key-up iff its key-down was blocked
                     Current::Undecided => ctx.presses.borrow_mut().decide(
                         keycode,

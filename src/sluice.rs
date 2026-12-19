@@ -10,9 +10,11 @@
 //! - **Closing:** [`Sluice::close`], from the caller, or from the tap
 //!   callback itself when a trigger hotkey goes down (no gap at all).
 //! - **What is held:** every key press no blocking or tap-through hotkey
-//!   claimed, with its autorepeats and its key-up. A key-up or repeat of a
-//!   press that went to the application stays with it and passes. Modifier
-//!   changes always pass; a held key-down carries its own flags.
+//!   claimed, with its autorepeats and its key-up. A tap-through press that
+//!   turned out a tap is such a press, typed where its tap was decided
+//!   ([`Sluice::on_tapped`]). A key-up or repeat of a press that went to
+//!   the application stays with it and passes. Modifier changes always
+//!   pass; a held key-down carries its own flags.
 //! - **Commands** (a key with ⌘ or ⌃) and **mouse clicks** follow
 //!   [`Interrupt`]: act at once while the held keys keep waiting, send the
 //!   held keys first, or (commands) wait in order like any other key.
@@ -374,6 +376,8 @@ impl<E> SluiceOutcome<E> {
 
 /// What becomes of a tapped tap-through press ([`Sluice::on_tapped`]).
 #[derive(Debug, PartialEq, Eq)]
+// Windows holds a tapped press its own way (`sluice_tap`); Linux not yet.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) enum Tapped<E> {
     /// Held like a key typed now; its repeats and key-up to come are held
     /// with it.
@@ -772,16 +776,49 @@ impl<E> Sluice<E> {
     /// A tap-through press that turned out a tap: its key-down and the
     /// autorepeats held back with it, of the given [`KeyKind`]. It is a key
     /// the person typed, so the sluice treats it as one typed now.
+    ///
+    /// Held, its key-down waits in the queue where it stands in the order
+    /// typed (where the tap was decided: its key-up, or the next key's
+    /// press), the autorepeats behind it, each a press of its own, and its
+    /// repeats and key-up to come are held with it, as any held press's.
+    /// Not held (the sluice open, a command passing alongside, the release
+    /// key, a switch), it goes out at once, behind what the sluice let out
+    /// for it.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn on_tapped(
         &mut self,
-        _key_id: u32,
-        _kind: KeyKind,
+        key_id: u32,
+        kind: KeyKind,
         events: Vec<E>,
-        _now: Instant,
+        now: Instant,
     ) -> Tapped<E> {
-        Tapped::Out {
-            release: Vec::new(),
-            events,
+        let mut events = events.into_iter();
+        let Some(down) = events.next() else {
+            return Tapped::Out {
+                release: Vec::new(),
+                events: Vec::new(),
+            };
+        };
+        let mut down = Some(down);
+        let outcome = self.on_key(key_id, PressPart::Down, kind, now, || {
+            // Called once, only when the press is held.
+            down.take().expect("the key-down is there until held")
+        });
+        match (outcome.verdict, down) {
+            (Verdict::Hold, None) => {
+                for repeat in events {
+                    self.queue.push(Held {
+                        key: key_id,
+                        part: PressPart::Repeat,
+                        event: repeat,
+                    });
+                }
+                Tapped::Held
+            }
+            (_, down) => Tapped::Out {
+                release: outcome.release,
+                events: down.into_iter().chain(events).collect(),
+            },
         }
     }
 
