@@ -915,9 +915,14 @@ impl<T> Outbox<T> {
     }
 
     /// Sends what waits, in order, where `reaches` says a replay reaches
-    /// the window in front now; `send` is called with no lock held. Returns
-    /// at once where another thread sends: that one sends these too.
-    pub(crate) fn flush(&self, mut reaches: impl FnMut() -> bool, mut send: impl FnMut(Vec<T>)) {
+    /// the window in front now; `send` is called with no lock held and
+    /// returns what of its batch it couldn't send. Returns at once where
+    /// another thread sends: that one sends these too.
+    pub(crate) fn flush(
+        &self,
+        mut reaches: impl FnMut() -> bool,
+        mut send: impl FnMut(Vec<T>) -> Vec<T>,
+    ) {
         loop {
             let Ok(sending) = self.sending.try_lock() else {
                 return;
@@ -926,7 +931,7 @@ impl<T> Outbox<T> {
                 return;
             }
             let batch = std::mem::take(&mut *self.queue());
-            send(batch);
+            let _unsent = send(batch);
             drop(sending);
             // What came in while this sender held the turn and found it
             // taken is this sender's to send.
@@ -942,7 +947,7 @@ impl<T> Outbox<T> {
         &self,
         events: Vec<T>,
         reaches: impl FnMut() -> bool,
-        send: impl FnMut(Vec<T>),
+        send: impl FnMut(Vec<T>) -> Vec<T>,
     ) {
         self.push(events);
         self.flush(reaches, send);
@@ -1565,14 +1570,42 @@ mod tests {
     fn the_outbox_keeps_events_while_nothing_reachable_is_in_front() {
         let outbox: Outbox<u32> = Outbox::default();
         let sent = std::cell::RefCell::new(Vec::new());
-        outbox.send(vec![1, 2], || false, |e| sent.borrow_mut().extend(e));
+        outbox.send(
+            vec![1, 2],
+            || false,
+            |e| {
+                sent.borrow_mut().extend(e);
+                Vec::new()
+            },
+        );
         assert_eq!(outbox.waiting(), 2);
         assert!(sent.borrow().is_empty());
-        outbox.send(vec![3], || false, |e| sent.borrow_mut().extend(e));
-        outbox.send(Vec::new(), || true, |e| sent.borrow_mut().extend(e));
+        outbox.send(
+            vec![3],
+            || false,
+            |e| {
+                sent.borrow_mut().extend(e);
+                Vec::new()
+            },
+        );
+        outbox.send(
+            Vec::new(),
+            || true,
+            |e| {
+                sent.borrow_mut().extend(e);
+                Vec::new()
+            },
+        );
         assert_eq!(*sent.borrow(), vec![1, 2, 3], "in order, once it reaches");
         assert_eq!(outbox.waiting(), 0);
-        outbox.send(vec![4], || true, |e| sent.borrow_mut().extend(e));
+        outbox.send(
+            vec![4],
+            || true,
+            |e| {
+                sent.borrow_mut().extend(e);
+                Vec::new()
+            },
+        );
         assert_eq!(*sent.borrow(), vec![1, 2, 3, 4]);
         let mut asked = false;
         outbox.send(
@@ -1608,6 +1641,7 @@ mod tests {
                     if rx.recv_timeout(Duration::from_millis(300)).is_err() {
                         hook_waited.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
+                    Vec::new()
                 },
             );
         });
@@ -1615,5 +1649,106 @@ mod tests {
             !hook_waited.load(std::sync::atomic::Ordering::SeqCst),
             "the hook waited for the outbox's lock while it sent"
         );
+    }
+
+    /// Review C4/B1/R5: a panic while one sender sends leaves the outbox's
+    /// turn poisoned; what comes after must still go out, and what the
+    /// panicking send had taken must not be lost.
+    #[test]
+    fn a_panic_while_sending_leaves_nothing_behind() {
+        let outbox: std::sync::Arc<Outbox<u32>> = std::sync::Arc::new(Outbox::default());
+        let o = std::sync::Arc::clone(&outbox);
+        let _ = std::thread::spawn(move || {
+            o.send(vec![1], || true, |_| panic!("send failed"));
+        })
+        .join();
+        let mut sent = Vec::new();
+        outbox.send(
+            vec![2],
+            || true,
+            |batch| {
+                sent.extend(batch);
+                Vec::new()
+            },
+        );
+        assert_eq!(
+            sent,
+            vec![1, 2],
+            "after a panic under the turn to send: sent {sent:?}, {} waiting",
+            outbox.waiting()
+        );
+    }
+
+    /// Review C5/B5: a sender that found nothing to send lets go of its
+    /// turn just as another thread puts something in and finds the turn
+    /// taken; neither may leave it waiting. A race, so many rounds.
+    #[test]
+    fn two_senders_at_once_leave_nothing_waiting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        let outbox: Arc<Outbox<u32>> = Arc::new(Outbox::default());
+        let mut left = 0usize;
+        let rounds = 100_000;
+        for _ in 0..rounds {
+            let sent = Arc::new(AtomicUsize::new(0));
+            let barrier = Arc::new(Barrier::new(2));
+            let (o, b, s) = (Arc::clone(&outbox), Arc::clone(&barrier), Arc::clone(&sent));
+            let a = std::thread::spawn(move || {
+                b.wait();
+                o.flush(
+                    || true,
+                    |batch| {
+                        s.fetch_add(batch.len(), Ordering::SeqCst);
+                        Vec::new()
+                    },
+                );
+            });
+            barrier.wait();
+            let s = Arc::clone(&sent);
+            outbox.send(
+                vec![1],
+                || true,
+                |batch| {
+                    s.fetch_add(batch.len(), Ordering::SeqCst);
+                    Vec::new()
+                },
+            );
+            a.join().unwrap();
+            if outbox.waiting() > 0 {
+                left += 1;
+                outbox.flush(|| true, |_| Vec::new());
+            }
+        }
+        assert_eq!(
+            left, 0,
+            "rounds that left an event waiting: {left} of {rounds}"
+        );
+    }
+
+    /// Review B6: what a send couldn't hand on (`SendInput` refused it:
+    /// another desktop or a window above came between the look and the
+    /// send) stays first in line, before anything put in after it.
+    #[test]
+    fn what_a_send_couldnt_hand_on_stays_first_in_line() {
+        let outbox: Outbox<u32> = Outbox::default();
+        let mut sent = Vec::new();
+        outbox.send(
+            vec![1, 2, 3],
+            || true,
+            |batch| {
+                sent.extend(batch.iter().take(1).copied());
+                batch[1..].to_vec()
+            },
+        );
+        assert_eq!(outbox.waiting(), 2, "the refused events are kept");
+        outbox.send(
+            vec![4],
+            || true,
+            |batch| {
+                sent.extend(batch);
+                Vec::new()
+            },
+        );
+        assert_eq!(sent, vec![1, 2, 3, 4], "in the order put in");
     }
 }

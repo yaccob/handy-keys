@@ -40,6 +40,9 @@ const VK_PROCESSKEY: u16 = 0xE5;
 thread_local! {
     static SENT: RefCell<Vec<(HeldKey, usize)>> = const { RefCell::new(Vec::new()) };
     static REACHES: Cell<bool> = const { Cell::new(true) };
+    /// `SendInput` refuses what it is handed (another desktop came between
+    /// the look and the send).
+    static REFUSED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn front() -> Option<isize> {
@@ -50,8 +53,12 @@ fn reaches(_front: Option<isize>) -> bool {
     REACHES.with(Cell::get)
 }
 
-fn record(keys: &[(HeldKey, usize)]) {
+fn record(keys: &[(HeldKey, usize)]) -> usize {
+    if REFUSED.with(Cell::get) {
+        return 0;
+    }
     SENT.with(|sent| sent.borrow_mut().extend_from_slice(keys));
+    keys.len()
 }
 
 const FAKE: Looks = Looks {
@@ -81,6 +88,8 @@ fn take_sent() -> Vec<(HeldKey, usize)> {
 fn rig(blocking: &[&str]) -> WinSluiceArc {
     SENT.with(|s| s.borrow_mut().clear());
     REACHES.with(|r| r.set(true));
+    REFUSED.with(|r| r.set(false));
+    fakes::reset();
     let sluice = WinSluice::new(FAKE);
     sluice.lock().unwrap().set_config(SluiceConfig {
         commands: crate::sluice::Interrupt::Hold,
@@ -132,6 +141,8 @@ fn close(sluice: &WinSluice) {
 }
 
 /// Plays one key event through the hook; whether the hook blocked it.
+/// What the hook lets past reaches the system's async key state, as it
+/// does on Windows.
 fn event(vk: u16, scan: u32, down: bool, flags: u32, extra: usize) -> bool {
     let alt = matches!(vk, VK_ALT_L | VK_ALT_R);
     let message = match (down, alt) {
@@ -155,7 +166,30 @@ fn event(vk: u16, scan: u32, down: bool, flags: u32, extra: usize) -> bool {
             LPARAM(&info as *const KBDLLHOOKSTRUCT as isize),
         )
     };
-    result.0 == 1
+    let blocked = result.0 == 1;
+    if !blocked {
+        fakes::ASYNC_DOWN.with(|d| {
+            let mut d = d.borrow_mut();
+            if down {
+                d.insert(vk);
+            } else {
+                d.remove(&vk);
+            }
+        });
+    }
+    blocked
+}
+
+/// A key let go of where the hook doesn't hear it (on another desktop,
+/// in a window of a program with higher rights).
+fn released_unheard(vk: u16) {
+    fakes::ASYNC_DOWN.with(|d| d.borrow_mut().remove(&vk));
+}
+
+/// The message loop's look at whether the hook hears, as it hears now.
+fn look(hearing: crate::platform::state::Hearing) {
+    fakes::HEARING.with(|h| h.set(Some(hearing)));
+    look_at_hearing();
 }
 
 fn down(vk: u16) -> bool {
@@ -549,7 +583,7 @@ thread_local! {
 /// and later then remove the hook). This send asks, from another thread,
 /// what the hook asks first for a replayed event: the sluice's lock, then
 /// the outbox's.
-fn send_as_windows_does(keys: &[(HeldKey, usize)]) {
+fn send_as_windows_does(keys: &[(HeldKey, usize)]) -> usize {
     let sluice = SENDING.with(|s| s.borrow().clone()).expect("a sluice");
     for _ in keys {
         let (tx, rx) = mpsc::channel();
@@ -561,9 +595,10 @@ fn send_as_windows_does(keys: &[(HeldKey, usize)]) {
         });
         if rx.recv_timeout(Duration::from_millis(300)).is_err() {
             HOOK_HUNG.with(|h| h.set(true));
-            return;
+            return 0;
         }
     }
+    keys.len()
 }
 
 #[test]
@@ -648,20 +683,27 @@ fn review_win_l_with_keys_held_sends_them_first_and_types_no_l() {
     );
 }
 
+/// W5, on the way it happens (C3, R1): Ctrl+Alt+Del or a UAC prompt with
+/// only modifiers down; no session message comes, only the message loop's
+/// look at where the hook hears.
 #[test]
 fn review_a_modifier_whose_release_the_secure_desktop_swallowed_is_held_next_time() {
+    use crate::platform::state::Hearing;
     let sluice = rig(&[]);
     // Ctrl+Alt+Del while nothing is held: Del and both releases happen on
     // the secure desktop, out of the hook's sight.
     assert!(!down(VK_CTRL_L_REVIEW));
     assert!(!down(VK_ALT_L));
-    reconcile_modifiers_in_context();
+    look(Hearing::OtherDesktop);
+    released_unheard(VK_CTRL_L_REVIEW);
+    released_unheard(VK_ALT_L);
+    look(Hearing::Yes);
     // Back, a dictation runs: Ctrl+Z typed during it.
     close(&sluice);
     let ctrl_held = down(VK_CTRL_L_REVIEW);
     let z_held = down(0x5A);
     assert!(
-        ctrl_held == z_held,
+        ctrl_held && z_held,
         "Ctrl and Z part ways: Ctrl held {ctrl_held}, Z held {z_held}"
     );
 }
@@ -712,8 +754,11 @@ fn review_a_shift_pressed_before_the_close_comes_out_with_its_key() {
     );
 }
 
+/// W6, on the way it happens (C3): what waits in the outbox waits because
+/// a window above us is in front, where the hook doesn't hear the release.
 #[test]
 fn review_what_waits_in_the_outbox_leaves_nothing_pressed() {
+    use crate::platform::state::Hearing;
     let sluice = rig(&[]);
     close(&sluice);
     assert!(down(VK_SHIFT_L), "held");
@@ -726,9 +771,11 @@ fn review_what_waits_in_the_outbox_leaves_nothing_pressed() {
         .unwrap()
         .tick(Instant::now() + Duration::from_secs(5));
     sluice.let_out_numbered(out);
-    // Shift let go of, then an ordinary window in front again.
-    up(VK_SHIFT_L);
+    // Shift let go of there, unheard; then an ordinary window in front.
+    released_unheard(VK_SHIFT_L);
+    look(Hearing::WindowAbove);
     REACHES.with(|r| r.set(true));
+    look(Hearing::Yes);
     sluice.let_out(Vec::new());
     let out = sent();
     let downs = out.iter().filter(|k| **k == (VK_SHIFT_L, true)).count();
@@ -761,24 +808,22 @@ fn review_a_persons_click_shuts_the_gate_until_the_next_look() {
     );
 }
 
-/// W10: a key another program injected (a remapping tool, an on-screen
-/// keyboard) is typed like any other: held in order, not sent ahead.
+/// R4, C8: a key another program injected (a password manager's
+/// auto-type, a remapping tool, an on-screen keyboard) is never held: it
+/// goes on at once, as without the sluice, and what is held keeps waiting.
 #[test]
-fn review_another_programs_injected_key_is_held_in_order() {
+fn review_another_programs_injected_key_passes_and_is_never_held() {
     let sluice = rig(&[]);
     close(&sluice);
     assert!(tap(VK_A));
     let e_blocked = event(VK_E, 0, true, LLKHF_INJECTED.0, 0);
+    let e_up_blocked = event(VK_E, 0, false, LLKHF_INJECTED.0, 0);
     assert!(
-        e_blocked,
-        "another program's E overtakes the A typed earlier"
+        !e_blocked && !e_up_blocked,
+        "another program's injected E is held: down {e_blocked}, up {e_up_blocked}"
     );
-    event(VK_E, 0, false, LLKHF_INJECTED.0, 0);
-    let out = keys(&open_all(&sluice));
-    assert_eq!(
-        out,
-        vec![(VK_A, true), (VK_A, false), (VK_E, true), (VK_E, false)]
-    );
+    assert!(sent().is_empty(), "nothing held goes out ahead of it");
+    assert_eq!(keys(&open_all(&sluice)), vec![(VK_A, true), (VK_A, false)]);
 }
 
 /// W10: DanyWhere's own paste (Enigo's mark) passes a closed sluice.
@@ -866,6 +911,180 @@ fn review_a_poisoned_sluice_still_lets_out_what_it_held() {
     assert_eq!(out, vec![(VK_A, true), (VK_A, false)]);
 }
 
+// --- Red tests for the second reading ---
+
+/// C1: a key typed while DanyWhere pastes (its Ctrl, Enigo's mark, is
+/// down for the paste) goes out as typed, never as Ctrl+key.
+#[test]
+fn review_a_key_typed_during_danywheres_paste_gets_no_ctrl() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    let own = win_sluice::ENIGO_MARK;
+    assert!(!event(VK_CTRL_L, 0, true, LLKHF_INJECTED.0, own));
+    assert!(tap(VK_A), "held");
+    assert!(!event(0x56, 0, true, LLKHF_INJECTED.0, own));
+    assert!(!event(0x56, 0, false, LLKHF_INJECTED.0, own));
+    assert!(!event(VK_CTRL_L, 0, false, LLKHF_INJECTED.0, own));
+    assert_eq!(
+        keys(&open_all(&sluice)),
+        vec![(VK_A, true), (VK_A, false)],
+        "an 'a' typed during the paste comes out as Ctrl+A"
+    );
+}
+
+/// R1, C2, B2: modifiers let go of where the hook didn't hear it (the
+/// secure desktop, a window above) are up for the system; a key typed
+/// later never comes out with them.
+#[test]
+fn review_modifiers_let_go_of_unheard_are_never_pressed_around_a_key() {
+    use crate::platform::state::Hearing;
+    let sluice = rig(&[]);
+    const VK_DELETE: u16 = 0x2E;
+    const VK_BACK: u16 = 0x08;
+    const VK_X: u16 = 0x58;
+    // Ctrl+Alt+Del: the prompt comes, everything is let go of there.
+    assert!(!down(VK_CTRL_L));
+    assert!(!down(VK_ALT_L));
+    assert!(!down(VK_DELETE));
+    look(Hearing::OtherDesktop);
+    for vk in [VK_CTRL_L, VK_ALT_L, VK_DELETE] {
+        released_unheard(vk);
+    }
+    look(Hearing::Yes);
+    // A dictation: Ctrl+Backspace, then "x".
+    close(&sluice);
+    assert!(down(VK_CTRL_L));
+    assert!(tap(VK_BACK));
+    assert!(up(VK_CTRL_L));
+    assert!(tap(VK_X));
+    assert_eq!(
+        keys(&open_all(&sluice)),
+        vec![
+            (VK_CTRL_L, true),
+            (VK_BACK, true),
+            (VK_BACK, false),
+            (VK_CTRL_L, false),
+            (VK_X, true),
+            (VK_X, false)
+        ],
+        "the 'x' comes out as Ctrl+X"
+    );
+}
+
+/// The rule of the second reading: a key whose Ctrl, Alt or Win reached
+/// the system before the sluice closed is not held, so no replay ever
+/// presses them for it: it goes on as typed.
+#[test]
+fn review_a_key_with_a_ctrl_from_before_the_close_goes_on_as_typed() {
+    let sluice = rig(&[]);
+    assert!(!down(VK_CTRL_L), "open: Ctrl reaches the system");
+    close(&sluice);
+    assert!(!down(VK_E), "Ctrl+E is held");
+    assert!(!up(VK_E));
+    assert!(!up(VK_CTRL_L));
+    assert!(sent().is_empty());
+    assert_eq!(state(&sluice), SluiceState::Closed { held: 0 });
+}
+
+/// A focus event for the window in front.
+fn focus_event(window: isize) {
+    use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
+    use windows::Win32::UI::WindowsAndMessaging::EVENT_OBJECT_FOCUS;
+    // SAFETY: the callback reads its arguments only.
+    unsafe {
+        focus_moved(
+            HWINEVENTHOOK::default(),
+            EVENT_OBJECT_FOCUS,
+            windows::Win32::Foundation::HWND(window as _),
+            0,
+            0,
+            0,
+            0,
+        );
+    }
+}
+
+/// R2: the application moved the focus itself (a dialog of the same page,
+/// an autofocus), maybe into a password field: what is held keeps
+/// waiting, a fresh key goes on at once, until the next look.
+#[test]
+fn review_a_focus_moved_by_the_application_sends_nothing_held_into_the_new_field() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    focus_event(FRONT);
+    let e_blocked = down(VK_E);
+    let out = sent();
+    assert!(
+        !e_blocked && out.is_empty(),
+        "what was held went into the field that has the focus now: {out:?}"
+    );
+    assert!(!up(VK_E));
+    assert_eq!(state(&sluice), SluiceState::Closed { held: 2 });
+}
+
+/// R3, C6: only the focus of the window in front counts; not that of a
+/// window behind it, nor that of a window of ours (the overlay's
+/// WebView2).
+#[test]
+fn review_focus_events_of_other_windows_change_nothing() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    focus_event(0x9999);
+    assert!(down(VK_E), "a window behind the front's focus let E go");
+    assert!(up(VK_E));
+    fakes::OUR_WINDOWS.with(|w| w.borrow_mut().insert(FRONT));
+    focus_event(FRONT);
+    assert!(tap(VK_Q), "a window of ours let Q go");
+    assert!(sent().is_empty(), "nothing goes out: {:?}", sent());
+}
+
+/// B6: what `SendInput` refused (another desktop came between the look
+/// and the send) waits and goes out once it can, never lost.
+#[test]
+fn review_what_sendinput_refused_goes_out_later() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    REFUSED.with(|r| r.set(true));
+    assert!(open_all(&sluice).is_empty());
+    REFUSED.with(|r| r.set(false));
+    sluice.let_out(Vec::new());
+    assert_eq!(sent(), vec![(VK_A, true), (VK_A, false)]);
+}
+
+/// C9: Win right after a tap-through key still undecided is the shell's,
+/// as Win is anywhere: what is held goes out first, then Win.
+#[test]
+fn review_win_after_an_undecided_tap_through_key_is_not_held() {
+    let sluice = rig(&[]);
+    let hotkeys: crate::tap_through::TapThroughHotkeys = Default::default();
+    hotkeys
+        .lock()
+        .unwrap()
+        .insert("Space".parse().unwrap(), Duration::from_millis(300));
+    HOOK_CONTEXT.with(|cell| {
+        cell.borrow_mut().as_mut().unwrap().tap_through = Some(WinTap {
+            hotkeys,
+            shared: Arc::new(crate::tap_through::TapShared::with_pause(Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            ))),
+            report: Arc::new(|_| {}),
+        });
+    });
+    close(&sluice);
+    assert!(tap(VK_A));
+    down(VK_SPACE);
+    down(VK_WIN_L);
+    let out = sent();
+    assert!(
+        out.contains(&(VK_WIN_L, true)),
+        "Win waits in the sluice: {out:?}"
+    );
+    assert_eq!(out.first(), Some(&(VK_A, true)), "{out:?}");
+}
+
 // --- Each key with the modifiers it was typed with ---
 
 fn typed(vk: u16, down: bool, mods: Option<u8>) -> (HeldKey, usize) {
@@ -900,8 +1119,8 @@ fn a_ctrl_down_now_but_not_when_typed_is_lifted_around_the_key() {
     let out = win_sluice::with_modifiers(vec![typed(VK_A, true, Some(0))], bit(VK_CTRL_L));
     assert_eq!(
         keys(&out),
-        vec![(VK_CTRL_L, false), (VK_A, true), (VK_CTRL_L, true)],
-        "no Ctrl+A where an 'a' was typed"
+        vec![(VK_CTRL_L, false), (VK_A, true)],
+        "no Ctrl+A where an 'a' was typed, and no Ctrl pressed again after it"
     );
 }
 
@@ -914,9 +1133,9 @@ fn a_lifted_alt_gets_a_mask_first_so_no_menu_opens() {
             (MENU_MASK_VK, true),
             (MENU_MASK_VK, false),
             (VK_ALT_L, false),
-            (VK_A, true),
-            (VK_ALT_L, true)
-        ]
+            (VK_A, true)
+        ],
+        "no Alt pressed again after it"
     );
 }
 

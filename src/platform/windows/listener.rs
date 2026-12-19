@@ -13,7 +13,7 @@ use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LBUTTON, VK_LCONTROL, VK_LMENU,
     VK_LSHIFT, VK_LWIN, VK_MBUTTON, VK_RBUTTON, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
     VK_XBUTTON1, VK_XBUTTON2,
@@ -391,7 +391,7 @@ fn physical_modifiers() -> Modifiers {
     let mut held = Modifiers::empty();
     for (vk, modifier) in MODIFIER_KEYS {
         // High bit set = key currently down.
-        if unsafe { GetAsyncKeyState(vk.0 as i32) } as u16 & 0x8000 != 0 {
+        if async_key_down(vk.0) {
             held |= modifier;
         }
     }
@@ -542,9 +542,48 @@ fn ended_key_held(vk: u16) -> bool {
     ) {
         return true;
     }
+    async_key_down(vk)
+}
+
+/// Whether the system's async key state has the key of `vk` down: what
+/// went past every hook, from the keyboard or injected.
+#[cfg(not(test))]
+pub(super) fn async_key_down(vk: u16) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     // SAFETY: a plain query of a key's state.
     let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
     state as u16 & 0x8000 != 0
+}
+
+/// A test's async key state: what its events let past the hook.
+#[cfg(test)]
+pub(super) fn async_key_down(vk: u16) -> bool {
+    fakes::ASYNC_DOWN.with(|d| d.borrow().contains(&vk))
+}
+
+/// What a test makes the system say: the async key state, whether the
+/// hook hears, which windows are this process's.
+#[cfg(test)]
+pub(super) mod fakes {
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashSet;
+
+    use crate::platform::state::Hearing;
+
+    thread_local! {
+        pub(crate) static ASYNC_DOWN: RefCell<HashSet<u16>> = RefCell::new(HashSet::new());
+        pub(crate) static HEARING: Cell<Option<Hearing>> = const { Cell::new(None) };
+        #[allow(dead_code)]
+        pub(crate) static OUR_WINDOWS: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
+    }
+
+    /// Back to a keyboard with nothing down, a hook that hears and no
+    /// window of ours.
+    pub(crate) fn reset() {
+        ASYNC_DOWN.with(|d| d.borrow_mut().clear());
+        HEARING.with(|h| h.set(None));
+        OUR_WINDOWS.with(|w| w.borrow_mut().clear());
+    }
 }
 
 /// How often the message loop asks whether the hook still hears the keys,
@@ -596,6 +635,10 @@ fn settle_hearing(ctx: &mut HookContext, hearing: Hearing, held: impl FnMut(u16)
 /// Whether the hook hears the keys now ([`hearing`]), its last event having
 /// come while `heard_in` was in front.
 fn hook_hears(heard_in: Option<isize>) -> Hearing {
+    #[cfg(test)]
+    if let Some(hearing) = fakes::HEARING.with(std::cell::Cell::get) {
+        return hearing;
+    }
     if !on_input_desktop() {
         return Hearing::OtherDesktop;
     }

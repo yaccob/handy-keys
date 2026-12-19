@@ -189,7 +189,8 @@ pub(crate) enum MayHold {
 pub(crate) struct Looks {
     pub front: fn() -> Option<isize>,
     pub reaches: fn(Option<isize>) -> bool,
-    pub send: fn(&[(HeldKey, usize)]),
+    /// Sends key events; how many of them the system took.
+    pub send: fn(&[(HeldKey, usize)]) -> usize,
 }
 
 impl Looks {
@@ -256,7 +257,8 @@ impl WinSluice {
             || (looks.reaches)((looks.front)()),
             |batch| {
                 let now_down = self.sys_mods.load(Ordering::SeqCst);
-                (looks.send)(&with_modifiers(batch, now_down));
+                let _ = (looks.send)(&with_modifiers(batch, now_down));
+                Vec::new()
             },
         );
     }
@@ -473,10 +475,10 @@ pub(crate) fn key_inputs(keys: &[(HeldKey, usize)]) -> Vec<INPUT> {
         .collect()
 }
 
-/// Sends key events. Never logs which key.
-fn send_keys(keys: &[(HeldKey, usize)]) {
+/// Sends key events; how many the system took. Never logs which key.
+fn send_keys(keys: &[(HeldKey, usize)]) -> usize {
     if keys.is_empty() {
-        return;
+        return 0;
     }
     let inputs = key_inputs(keys);
     // SAFETY: the inputs are fully initialised keyboard inputs.
@@ -487,6 +489,7 @@ fn send_keys(keys: &[(HeldKey, usize)]) {
             inputs.len()
         );
     }
+    sent as usize
 }
 
 /// The input that presses `button` again where the pointer is, marked as
