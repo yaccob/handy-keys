@@ -1986,4 +1986,62 @@ mod tests {
         );
         assert_eq!(key(&mut s, 2, Up, "sp^", now).verdict, Verdict::Untouched);
     }
+
+    // --- Third reading: probes ---
+
+    /// The send went out (`SendInput` returned) and the sender panicked
+    /// after it: what went out must not go out a second time.
+    #[test]
+    fn reading3_a_panic_after_the_send_went_out_sends_nothing_twice() {
+        use std::sync::{Arc, Mutex};
+        let outbox: Arc<Outbox<u32>> = Arc::new(Outbox::default());
+        let sent: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let (o, s) = (Arc::clone(&outbox), Arc::clone(&sent));
+        let _ = std::thread::spawn(move || {
+            o.send(
+                vec![1],
+                || true,
+                |batch| {
+                    s.lock().unwrap().extend(batch);
+                    panic!("after the send went out");
+                },
+            );
+        })
+        .join();
+        let s = Arc::clone(&sent);
+        outbox.send(
+            vec![2],
+            || true,
+            |batch| {
+                s.lock().unwrap().extend(batch);
+                Vec::new()
+            },
+        );
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(sent, vec![1, 2], "a key went out twice: {sent:?}");
+    }
+
+    /// Windows hands a key it must not hold (nothing known of the field
+    /// with the focus, or a Ctrl down that the sluice doesn't hold) to the
+    /// sluice as `KeyKind::Switch`. While a replay is on its way and the
+    /// next dictation closed the sluice again, it is held all the same and
+    /// kept for that dictation's end.
+    #[test]
+    fn reading3_a_key_that_must_not_be_held_is_not_kept_while_a_replay_is_on_its_way() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        let out = s.open(Release::Replay, now);
+        // The next dictation starts while the replay is on its way.
+        s.close(now);
+        let doubt = s.on_key(2, Down, KeyKind::Switch, now, || "p");
+        s.on_replayed(out.last().unwrap().seq);
+        assert!(
+            doubt.verdict != Verdict::Hold && s.state() == SluiceState::Closed { held: 0 },
+            "a key typed in doubt is kept: {:?}, {:?}",
+            doubt.verdict,
+            s.state()
+        );
+    }
 }

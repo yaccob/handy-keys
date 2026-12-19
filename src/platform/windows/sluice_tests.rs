@@ -40,24 +40,38 @@ const VK_PROCESSKEY: u16 = 0xE5;
 thread_local! {
     static SENT: RefCell<Vec<(HeldKey, usize)>> = const { RefCell::new(Vec::new()) };
     static REACHES: Cell<bool> = const { Cell::new(true) };
+    /// The window in front now ([`FRONT`] unless a test moves it).
+    static FRONT_NOW: Cell<isize> = const { Cell::new(FRONT) };
     /// `SendInput` refuses what it is handed (another desktop came between
     /// the look and the send).
     static REFUSED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn front() -> Option<isize> {
-    Some(FRONT)
+    Some(FRONT_NOW.with(Cell::get))
 }
 
 fn reaches(_front: Option<isize>) -> bool {
     REACHES.with(Cell::get)
 }
 
+/// What `SendInput` takes reaches the system: the async key state moves
+/// with each event sent, as it does on Windows.
 fn record(keys: &[(HeldKey, usize)]) -> usize {
     if REFUSED.with(Cell::get) {
         return 0;
     }
     SENT.with(|sent| sent.borrow_mut().extend_from_slice(keys));
+    fakes::ASYNC_DOWN.with(|d| {
+        let mut d = d.borrow_mut();
+        for (key, _) in keys {
+            if key.is_key_down {
+                d.insert(key.vk);
+            } else {
+                d.remove(&key.vk);
+            }
+        }
+    });
     keys.len()
 }
 
@@ -89,6 +103,7 @@ fn rig(blocking: &[&str]) -> WinSluiceArc {
     SENT.with(|s| s.borrow_mut().clear());
     REACHES.with(|r| r.set(true));
     REFUSED.with(|r| r.set(false));
+    FRONT_NOW.with(|f| f.set(FRONT));
     fakes::reset();
     let sluice = WinSluice::new(FAKE);
     sluice.lock().unwrap().set_config(SluiceConfig {
@@ -654,28 +669,16 @@ fn review_win_l_locks_the_screen_at_once() {
 }
 
 /// Win+L with keys held: they go out first, to the window they were typed
-/// in, Win follows them, and L never reaches the application as an "l".
+/// in, Win follows them as a copy, L goes nowhere, and the screen is locked
+/// as Win+L would have (an injected Win+L never locks).
 #[test]
 fn review_win_l_with_keys_held_sends_them_first_and_types_no_l() {
     let sluice = rig(&[]);
     close(&sluice);
     assert!(tap(VK_A), "held");
-    down(VK_WIN_L);
-    let l_blocked = down(VK_L);
-    let out = sent();
-    assert_eq!(
-        out.first(),
-        Some(&(VK_A, true)),
-        "what was held goes first: {out:?}"
-    );
-    assert!(
-        !l_blocked || !out.contains(&(VK_L, true)),
-        "L passed with Win held by the sluice: {out:?}"
-    );
-    assert!(
-        l_blocked || out.contains(&(VK_WIN_L, true)),
-        "L reaches the system without Win: {out:?}"
-    );
+    assert!(down(VK_WIN_L), "Win follows what is held as a copy");
+    assert!(down(VK_L), "L goes nowhere");
+    assert_eq!(sent(), vec![(VK_A, true), (VK_A, false), (VK_WIN_L, true)]);
     assert_eq!(
         win_sluice::SCREEN_LOCKS.with(Cell::get),
         1,
@@ -715,27 +718,54 @@ fn review_a_key_the_gate_wont_hold_keeps_the_shift_the_sluice_holds() {
     assert!(down(VK_SHIFT_L), "Shift held");
     // The focus moved to a password field: the look shut the gate.
     sluice.shared.gate.shut();
-    let a_blocked = down(VK_A);
-    assert!(
-        a_blocked || sent().contains(&(VK_SHIFT_L, true)),
-        "'A' reaches the password field as 'a': the system never saw Shift"
+    assert!(down(VK_A), "A goes on as a copy, with its Shift");
+    assert_eq!(
+        sent(),
+        vec![(VK_SHIFT_L, true), (VK_A, true), (VK_SHIFT_L, false)],
+        "'A' reaches the password field with the Shift the sluice holds, and nothing held goes along"
     );
+    assert_eq!(state(&sluice), SluiceState::Closed { held: 1 });
 }
 
+/// The gate ran out for the window the keys were held for (a look came
+/// late): what is held goes first, then the key, as a copy behind it.
 #[test]
 fn review_a_key_the_gate_wont_hold_never_overtakes_what_is_held() {
     let sluice = rig(&[]);
     close(&sluice);
     assert!(tap(VK_A));
-    // The gate flickers: its time ran out for this window before the next
-    // look's answer (a shut gate is a known password field, where a key
-    // passes at once and what is held waits for the text).
     sluice.shared.gate.allow_until(FRONT, Instant::now());
-    let e_blocked = down(VK_E);
-    let out = sent();
+    assert!(down(VK_E), "E follows what is held as a copy");
+    assert_eq!(sent(), vec![(VK_A, true), (VK_A, false), (VK_E, true)]);
+    assert!(!up(VK_E), "its release follows its copy");
+}
+
+/// After a focus event nothing typed overtakes what was typed before it:
+/// a key typed until the next look answers waits with the others.
+#[test]
+fn a_key_typed_after_a_focus_event_waits_behind_what_is_held() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A));
+    focus_event(FRONT);
+    assert!(tap(VK_E), "E waits until the look answers");
     assert!(
-        e_blocked || out.first() == Some(&(VK_A, true)),
-        "E reaches the application before the A typed earlier: {out:?}"
+        sent().is_empty(),
+        "nothing goes into the field that has the focus now"
+    );
+    // The look: no password field.
+    open_gate(&sluice);
+    assert!(tap(VK_Q));
+    assert_eq!(
+        keys(&open_all(&sluice)),
+        vec![
+            (VK_A, true),
+            (VK_A, false),
+            (VK_E, true),
+            (VK_E, false),
+            (VK_Q, true),
+            (VK_Q, false)
+        ]
     );
 }
 
@@ -786,9 +816,11 @@ fn review_what_waits_in_the_outbox_leaves_nothing_pressed() {
 // --- Red tests for the findings the review left without one ---
 
 /// W7: a click of the person's may move the focus into a password field
-/// within the same window: the gate shuts until the next look says so.
+/// within the same window: what is held goes out ahead of it, and the gate
+/// runs out until the next look says so, so a key typed after it goes
+/// first behind what is held and is never held itself.
 #[test]
-fn review_a_persons_click_shuts_the_gate_until_the_next_look() {
+fn review_a_persons_click_lets_the_gate_run_out_until_the_next_look() {
     use windows::Win32::UI::WindowsAndMessaging::{MSLLHOOKSTRUCT, WM_LBUTTONDOWN};
     let sluice = rig(&[]);
     close(&sluice);
@@ -802,9 +834,10 @@ fn review_a_persons_click_shuts_the_gate_until_the_next_look() {
             LPARAM(&info as *const MSLLHOOKSTRUCT as isize),
         );
     }
-    assert!(
-        !sluice.shared.gate.allows(Some(FRONT), Instant::now()),
-        "the gate stays open after a click"
+    assert_eq!(
+        sluice.shared.gate.verdict(Some(FRONT), Instant::now()),
+        crate::sluice::GateVerdict::LetOutFirst,
+        "after a click the gate holds on, or names no reason"
     );
 }
 
@@ -1005,22 +1038,19 @@ fn focus_event(window: isize) {
 }
 
 /// R2: the application moved the focus itself (a dialog of the same page,
-/// an autofocus), maybe into a password field: what is held keeps
-/// waiting, a fresh key goes on at once, until the next look.
+/// an autofocus), maybe into a password field: nothing held goes into the
+/// field that has the focus now, and a key typed then waits behind what is
+/// held until the next look answers.
 #[test]
 fn review_a_focus_moved_by_the_application_sends_nothing_held_into_the_new_field() {
     let sluice = rig(&[]);
     close(&sluice);
     assert!(tap(VK_A), "held");
     focus_event(FRONT);
-    let e_blocked = down(VK_E);
-    let out = sent();
-    assert!(
-        !e_blocked && out.is_empty(),
-        "what was held went into the field that has the focus now: {out:?}"
-    );
-    assert!(!up(VK_E));
-    assert_eq!(state(&sluice), SluiceState::Closed { held: 2 });
+    assert!(down(VK_E), "E waits for the look");
+    assert!(up(VK_E));
+    assert!(sent().is_empty(), "{:?}", sent());
+    assert_eq!(state(&sluice), SluiceState::Closed { held: 4 });
 }
 
 /// R3, C6: only the focus of the window in front counts; not that of a
@@ -1190,4 +1220,276 @@ fn modifiers_the_sluice_sends_itself_never_carry_a_mark_that_holds_them() {
         .iter()
         .filter(|(k, _)| k.vk == VK_SHIFT_L)
         .all(|(_, extra)| *extra == REPLAY_EXTRA_INFO));
+}
+
+// --- Third reading (#358): red tests ---
+
+const VK_V: u16 = 0x56;
+const VK_RETURN: u16 = 0x0D;
+const ALTGR_PHANTOM_SCAN: u32 = 0x21D;
+
+/// Finding 1: a Ctrl the person pressed while the gate was shut (a look
+/// found a password field for a moment) reached the system as typed. Ctrl+V
+/// after the next look: what is held goes out first, and the sluice lifts
+/// that Ctrl around it; it must press it again, or the V arrives as a
+/// plain "v".
+#[test]
+fn reading3_a_ctrl_the_person_holds_is_not_taken_away_from_its_key() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    sluice.shared.gate.shut();
+    assert!(!down(VK_CTRL_L), "the gate is shut: Ctrl goes on at once");
+    open_gate(&sluice);
+    down(VK_V);
+    let out = sent();
+    let v = out
+        .iter()
+        .position(|k| *k == (VK_V, true))
+        .unwrap_or_else(|| panic!("V never went out: {out:?}"));
+    let lifted = out[..v].iter().rposition(|k| *k == (VK_CTRL_L, false));
+    let pressed_again = out[..v].iter().rposition(|k| *k == (VK_CTRL_L, true));
+    assert!(
+        lifted.is_none() || pressed_again > lifted,
+        "Ctrl+V reaches the application as a plain v: {out:?}"
+    );
+}
+
+/// Finding 1 with AltGr: the person holds AltGr (its phantom Left Ctrl and
+/// Right Alt reached the system while the gate was shut) and types Q ('@'
+/// on a German layout). The 'a' held before goes out first without AltGr,
+/// and without its phantom Ctrl, which would make it Ctrl+A; AltGr is down
+/// again for the Q.
+#[test]
+fn reading3_a_persons_altgr_is_down_again_for_its_key() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    sluice.shared.gate.shut();
+    assert!(!event(VK_CTRL_L, ALTGR_PHANTOM_SCAN, true, 0, 0));
+    assert!(!event(VK_ALT_R, 0x38, true, LLKHF_EXTENDED.0, 0));
+    open_gate(&sluice);
+    down(VK_Q);
+    let out = take_sent();
+    let at = |want: (u16, bool), from: usize| {
+        out[from..]
+            .iter()
+            .position(|(k, _)| (k.vk, k.is_key_down) == want)
+            .map(|i| i + from)
+    };
+    let a = at((VK_A, true), 0).expect("the 'a' went out");
+    let q = at((VK_Q, true), a).expect("the Q went out after it");
+    let phantom = |down: bool, range: std::ops::Range<usize>| {
+        out[range].iter().any(|(k, _)| {
+            k.vk == VK_CTRL_L && k.scan == ALTGR_PHANTOM_SCAN && k.is_key_down == down
+        })
+    };
+    let all = keys(&out);
+    assert!(all[..a].contains(&(VK_ALT_R, false)), "{all:?}");
+    assert!(
+        phantom(false, 0..a),
+        "the 'a' goes out with Ctrl down: {all:?}"
+    );
+    assert!(
+        all[a..q].contains(&(VK_ALT_R, true)),
+        "Q without AltGr: {all:?}"
+    );
+    assert!(phantom(true, a..q), "Q without its phantom Ctrl: {all:?}");
+}
+
+/// Finding 2: what was typed stays in order around a focus event: the
+/// letters typed after it wait with those before until the look answers.
+#[test]
+fn reading3_letters_typed_around_a_focus_event_stay_in_order() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    focus_event(FRONT);
+    assert!(tap(VK_E), "e waits for the look");
+    open_gate(&sluice);
+    assert!(tap(VK_Q), "held again after the next look");
+    assert!(sent().is_empty(), "{:?}", sent());
+    assert_eq!(
+        keys(&open_all(&sluice)),
+        vec![
+            (VK_A, true),
+            (VK_A, false),
+            (VK_E, true),
+            (VK_E, false),
+            (VK_Q, true),
+            (VK_Q, false)
+        ]
+    );
+}
+
+/// Finding 2, a dead key: ^ before a focus event and e after it stay
+/// together, so the application still makes 'ê'.
+#[test]
+fn reading3_a_dead_key_and_its_letter_stay_together_around_a_focus_event() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_OEM_5), "^ held");
+    focus_event(FRONT);
+    assert!(tap(VK_E), "e waits with it");
+    open_gate(&sluice);
+    assert_eq!(
+        keys(&open_all(&sluice)),
+        vec![
+            (VK_OEM_5, true),
+            (VK_OEM_5, false),
+            (VK_E, true),
+            (VK_E, false)
+        ]
+    );
+}
+
+/// Finding 2: the look after the focus event finds a password field. What
+/// was typed since the focus event was typed into it and goes there now, in
+/// order, before the next key; what was held before it keeps waiting and
+/// never goes into the password field ahead of the text.
+#[test]
+fn reading3_keys_typed_into_a_password_field_after_a_focus_event_go_there_alone() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    focus_event(FRONT);
+    assert!(tap(VK_E), "e waits for the look");
+    // The look: a password field.
+    sluice.shared.gate.shut();
+    assert!(
+        down(VK_Q),
+        "Q follows them into the password field as a copy"
+    );
+    assert!(!up(VK_Q), "its release follows its copy");
+    assert_eq!(
+        sent(),
+        vec![(VK_E, true), (VK_E, false), (VK_Q, true)],
+        "e first, alone, then Q"
+    );
+    assert_eq!(keys(&open_all(&sluice)), vec![(VK_A, true), (VK_A, false)]);
+}
+
+/// Finding 3: DanyWhere's own key after the text (Shift+Enter, sent with
+/// the pass mark, not Enigo's) has its Shift down for a moment: a letter
+/// typed then is the person's, without a Shift.
+#[test]
+fn reading3_a_key_typed_during_danywheres_own_shift_enter_gets_no_shift() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    let own = REPLAY_EXTRA_INFO;
+    assert!(!event(VK_SHIFT_L, 0, true, LLKHF_INJECTED.0, own));
+    assert!(tap(VK_A), "held");
+    assert!(!event(VK_RETURN, 0, true, LLKHF_INJECTED.0, own));
+    assert!(!event(VK_RETURN, 0, false, LLKHF_INJECTED.0, own));
+    assert!(!event(VK_SHIFT_L, 0, false, LLKHF_INJECTED.0, own));
+    assert_eq!(
+        keys(&open_all(&sluice)),
+        vec![(VK_A, true), (VK_A, false)],
+        "an 'a' typed during DanyWhere's Shift+Enter comes out as 'A'"
+    );
+}
+
+/// Finding 3: DanyWhere's own Ctrl+Enter (pass mark): a key typed while its
+/// Ctrl is down is held like any other, and the sluice never lifts
+/// DanyWhere's Ctrl, so the Enter that follows keeps it.
+#[test]
+fn reading3_danywheres_own_ctrl_enter_keeps_its_ctrl() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    assert!(!event(
+        VK_CTRL_L,
+        0,
+        true,
+        LLKHF_INJECTED.0,
+        REPLAY_EXTRA_INFO
+    ));
+    assert!(down(VK_E), "E is held like any key");
+    let out = sent();
+    assert!(
+        !out.contains(&(VK_CTRL_L, false)),
+        "the sluice lifted DanyWhere's own Ctrl, and what was held went out before the end key: {out:?}"
+    );
+}
+
+/// Finding 3: nothing held goes out while DanyWhere's own modifier is down
+/// (its Ctrl+Enter, its paste's Ctrl): it waits until that is up, and goes
+/// out as typed.
+#[test]
+fn reading3_nothing_goes_out_while_danywheres_own_modifier_is_down() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    assert!(!event(
+        VK_CTRL_L,
+        0,
+        true,
+        LLKHF_INJECTED.0,
+        REPLAY_EXTRA_INFO
+    ));
+    assert!(open_all(&sluice).is_empty(), "'a' would go out as Ctrl+A");
+    assert!(!event(
+        VK_CTRL_L,
+        0,
+        false,
+        LLKHF_INJECTED.0,
+        REPLAY_EXTRA_INFO
+    ));
+    sluice.let_out(Vec::new());
+    assert_eq!(sent(), vec![(VK_A, true), (VK_A, false)]);
+}
+
+/// Finding 4: what waits for a window a replay reaches belongs to the
+/// window it was typed in. Another window in front by the time one is
+/// reachable again (a chat, ten minutes later) gets none of it.
+#[test]
+fn reading3_what_waits_never_goes_into_another_window() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    assert!(tap(VK_RETURN), "held");
+    // A UAC prompt is in front when the dictation ends.
+    REACHES.with(|r| r.set(false));
+    assert!(open_all(&sluice).is_empty());
+    // Later the person is in another window.
+    FRONT_NOW.with(|f| f.set(FRONT + 1));
+    REACHES.with(|r| r.set(true));
+    sluice.let_out(Vec::new());
+    assert!(sent().is_empty(), "typed into another window: {:?}", sent());
+    assert_eq!(sluice.outbox.waiting(), 0, "and nothing waits any more");
+}
+
+/// Finding 4: back in the window the keys were typed in, they go there.
+#[test]
+fn reading3_what_waits_goes_into_its_own_window() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(tap(VK_A), "held");
+    REACHES.with(|r| r.set(false));
+    assert!(open_all(&sluice).is_empty());
+    REACHES.with(|r| r.set(true));
+    sluice.let_out(Vec::new());
+    assert_eq!(sent(), vec![(VK_A, true), (VK_A, false)]);
+}
+
+/// Finding 9: AltGr held through the end of a dictation. Its phantom Left
+/// Ctrl went out again with the replay; Left Ctrl is down for the system
+/// because of AltGr, not because the person pressed Ctrl, so the next key
+/// with AltGr is no Ctrl+Alt hotkey.
+#[test]
+fn reading3_altgr_held_across_a_replay_is_no_ctrl() {
+    let sluice = rig(&[]);
+    close(&sluice);
+    assert!(event(VK_CTRL_L, ALTGR_PHANTOM_SCAN, true, 0, 0));
+    assert!(event(VK_ALT_R, 0x38, true, LLKHF_EXTENDED.0, 0));
+    assert!(tap(VK_Q));
+    let out = open_all(&sluice);
+    come_back(&out);
+    assert_eq!(state(&sluice), SluiceState::Open);
+    assert!(!down(VK_Q), "the sluice is open");
+    let mods = HOOK_CONTEXT.with(|c| c.borrow().as_ref().unwrap().current_modifiers);
+    assert!(
+        !mods.contains(Modifiers::CTRL_LEFT),
+        "AltGr reads as Ctrl+Alt after the replay: {mods:?}"
+    );
 }
