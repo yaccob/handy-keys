@@ -145,12 +145,22 @@ pub struct SluiceGate {
 }
 
 /// A gate's state: the window it is open for and until when (`None`:
-/// shut), and how often it was shut or let run out ([`SluiceGate::ticket`]).
+/// shut), the window whose focus moved and until when a press there waits
+/// for the next look ([`SluiceGate::pend`]), and how often it was shut or
+/// let run out ([`SluiceGate::ticket`]).
 #[derive(Debug, Default)]
 struct GateOpen {
     open: Option<(isize, Instant)>,
+    pending: Option<(isize, Instant)>,
     closings: u64,
 }
+
+/// How long a press typed after the focus moved waits for the caller's
+/// next look at the field ([`SluiceGate::pend`]); past it nothing known
+/// holds it any more. A look begins at most a tenth of a second after the
+/// focus moved and takes a quarter of a second at most (DanyWhere's
+/// `LOOK_EVERY` and `LOOK_WITHIN`).
+pub const PENDING_FOR: Duration = Duration::from_millis(500);
 
 /// The window a Linux caller opens the gate for: the listener under the grab
 /// can't tell windows apart, so the caller's look at the focused field
@@ -167,7 +177,9 @@ impl SluiceGate {
     /// Allow holding for keys typed while `window` is in front, until
     /// `until`.
     pub fn allow_until(&self, window: isize, until: Instant) {
-        self.state().open = Some((window, until));
+        let mut state = self.state();
+        state.open = Some((window, until));
+        state.pending = None;
     }
 
     /// Where a look begins: [`SluiceGate::allow_since`] with it opens the
@@ -184,6 +196,7 @@ impl SluiceGate {
             return false;
         }
         state.open = Some((window, until));
+        state.pending = None;
         true
     }
 
@@ -193,7 +206,30 @@ impl SluiceGate {
     pub fn shut(&self) {
         let mut state = self.state();
         state.open = None;
+        state.pending = None;
         state.closings += 1;
+    }
+
+    /// The focus moved in `window` (the application moved it, or another
+    /// window came to the front): nothing known says what the field with
+    /// the focus takes, so a fresh press there is held behind what is held
+    /// until the caller's next look ([`SluiceGate::allow_since`] keeps
+    /// it, [`SluiceGate::shut`] lets it go there alone), for
+    /// [`PENDING_FOR`] at most. A look begun before opens nothing.
+    pub fn pend(&self, window: isize, now: Instant) {
+        let mut state = self.state();
+        state.open = None;
+        state.pending = Some((window, now + PENDING_FOR));
+        state.closings += 1;
+    }
+
+    /// Whether a press typed in `front` at `now` waits for the next look
+    /// ([`SluiceGate::pend`]).
+    pub fn pending_for(&self, front: Option<isize>, now: Instant) -> bool {
+        matches!(
+            (self.state().pending, front),
+            (Some((window, until)), Some(front)) if window == front && now < until
+        )
     }
 
     /// The gate runs out now for the window it is open for: a fresh press
@@ -203,6 +239,7 @@ impl SluiceGate {
         if let Some((_, until)) = &mut state.open {
             *until = Instant::now().min(*until);
         }
+        state.pending = None;
         state.closings += 1;
     }
 
@@ -210,12 +247,17 @@ impl SluiceGate {
     /// `now`: held while the gate is open for it; once it ran out for that
     /// window without a word why (a look that came late), what is held goes
     /// out first, then the press; shut, or another window, it goes on at
-    /// once. In doubt (no window), it goes on.
+    /// once. In doubt (no window), it goes on. After the focus moved in
+    /// `front`, it is held until the next look ([`SluiceGate::pend`]).
     pub fn verdict(&self, front: Option<isize>, now: Instant) -> GateVerdict {
         let Some(front) = front else {
             return GateVerdict::Pass;
         };
-        match self.state().open {
+        let state = self.state();
+        if matches!(state.pending, Some((window, until)) if window == front && now < until) {
+            return GateVerdict::Hold;
+        }
+        match state.open {
             Some((window, until)) if window == front => {
                 if now < until {
                     GateVerdict::Hold
@@ -268,7 +310,8 @@ pub(crate) enum KeyKind {
     Release,
     /// A key that switches the window in front (⌘Tab on macOS): the held
     /// keys go out first, to the window they were typed in, then it acts;
-    /// the sluice stays closed for the window it switches to.
+    /// the sluice stays closed for the window it switches to. While a
+    /// replay is on its way it is never held: it follows the replay.
     Switch,
     /// A key the system acts on itself and that must reach it as typed
     /// (Windows: Win and every key while it is down, Win+L above all,
@@ -444,6 +487,9 @@ pub(crate) struct Sluice<E> {
     /// Where the caller's mark stands in the queue: what was held before it
     /// goes out with [`Sluice::open_to_mark`].
     mark: Option<usize>,
+    /// Where the queue stood when the focus moved ([`Sluice::split_here`]):
+    /// what was typed since waits for the caller's next look.
+    split: Option<usize>,
 }
 
 impl<E> Sluice<E> {
@@ -455,7 +501,58 @@ impl<E> Sluice<E> {
             held_presses: HashSet::new(),
             next_seq: 1,
             mark: None,
+            split: None,
         }
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    /// The focus moved while the sluice is closed: what is typed from now
+    /// on may belong to another field ([`SluiceGate::pend`]). The first
+    /// split of a wait wins.
+    pub(crate) fn split_here(&mut self) {
+        if matches!(self.gate, Gate::Closed { .. }) && self.split.is_none() {
+            self.split = Some(self.queue.len());
+        }
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    /// Whether what was typed since the focus moved waits for a look.
+    pub(crate) fn has_split(&self) -> bool {
+        self.split.is_some()
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    /// The look said the field may be held for: what was typed since the
+    /// focus moved stays where it is, behind what was held before.
+    pub(crate) fn keep_split(&mut self) {
+        self.split = None;
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    /// The look found a password field, or said nothing: what was typed
+    /// since the focus moved goes out now, in order, into the field it was
+    /// typed in, and those presses count as gone out. A repeat or release
+    /// of a press held before the focus moved stays with that press.
+    pub(crate) fn take_after_split(&mut self) -> Vec<Replay<E>> {
+        let Some(at) = self.split.take() else {
+            return Vec::new();
+        };
+        let at = at.min(self.queue.len());
+        let tail: Vec<Held<E>> = self.queue.drain(at..).collect();
+        let mut going: HashSet<u32> = HashSet::new();
+        let mut out = Vec::new();
+        for held in tail {
+            if held.part == PressPart::Down {
+                going.insert(held.key);
+                self.held_presses.remove(&held.key);
+                out.push(held.into_replay());
+            } else if going.contains(&held.key) {
+                out.push(held.into_replay());
+            } else {
+                self.queue.push(held);
+            }
+        }
+        out
     }
 
     /// Mark the queue's end: what is held now goes out first with
@@ -667,6 +764,7 @@ impl<E> Sluice<E> {
     fn take_all(&mut self) -> Vec<Replay<E>> {
         self.held_presses.clear();
         self.mark = None;
+        self.split = None;
         self.queue.drain(..).map(Held::into_replay).collect()
     }
 
@@ -741,7 +839,8 @@ impl<E> Sluice<E> {
             return hold(self, copy());
         }
         // A fresh press decides anew. While draining, nothing may overtake
-        // the replay on its way: everything but a passing command is held.
+        // the replay on its way: everything but a passing command, a window
+        // switch and a key of the shell is held.
         self.held_presses.remove(&key_id);
         if release_key && !draining {
             self.gate = Gate::Open;
@@ -754,7 +853,14 @@ impl<E> Sluice<E> {
                 Interrupt::FlushFirst | Interrupt::Hold => {}
             }
         }
-        if kind == KeyKind::Switch && !draining {
+        if kind == KeyKind::Switch {
+            if draining {
+                // Never held: it follows the replay on its way, as a copy.
+                return SluiceOutcome {
+                    release: Vec::new(),
+                    verdict: Verdict::PassAfter,
+                };
+            }
             return self.release_ahead();
         }
         if kind == KeyKind::Shell {
@@ -857,6 +963,7 @@ impl<E> Sluice<E> {
                     self.queue.clear();
                     self.held_presses.clear();
                     self.mark = None;
+                    self.split = None;
                     self.gate = Gate::Open;
                     return Vec::new();
                 }
@@ -967,6 +1074,37 @@ impl<T> Default for Outbox<T> {
     }
 }
 
+/// What an [`Outbox`]'s sender says of its batch while it sends: once it
+/// handed it to the system, a panic after that doesn't send it again.
+#[derive(Debug, Default)]
+pub(crate) struct Handed(std::cell::Cell<bool>);
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl Handed {
+    /// The batch went to the system (`SendInput` returned).
+    pub(crate) fn went_out(&self) {
+        self.0.set(true);
+    }
+}
+
+/// Takes a batch out of its outbox's line where its sender panicked after
+/// it handed it over ([`Outbox::flush`]).
+struct TakenIfHanded<'a, T> {
+    outbox: &'a Outbox<T>,
+    taken: usize,
+    handed: &'a Handed,
+}
+
+impl<T> Drop for TakenIfHanded<'_, T> {
+    fn drop(&mut self) {
+        if self.handed.0.get() {
+            let mut queue = self.outbox.queue();
+            let taken = self.taken.min(queue.len());
+            queue.drain(..taken);
+        }
+    }
+}
+
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 impl<T> Outbox<T> {
     fn queue(&self) -> std::sync::MutexGuard<'_, Vec<T>> {
@@ -985,13 +1123,15 @@ impl<T> Outbox<T> {
     /// returns what of its batch it couldn't send, which waits first in
     /// line for the next flush. Returns at once where another thread
     /// sends: that one sends these too, since a sender looks once more
-    /// after it let go of its turn. A panic in `send` loses nothing: the
-    /// batch leaves the line only once `send` returned, and the turn of a
-    /// sender that panicked is taken over.
+    /// after it let go of its turn. A panic in `send` loses nothing and
+    /// sends nothing twice: the batch leaves the line once `send` returned,
+    /// or, where it panicked, once it said it handed the batch to the
+    /// system ([`Handed::went_out`]); and the turn of a sender that
+    /// panicked is taken over.
     pub(crate) fn flush(
         &self,
         mut reaches: impl FnMut() -> bool,
-        mut send: impl FnMut(Vec<T>) -> Vec<T>,
+        mut send: impl FnMut(Vec<T>, &Handed) -> Vec<T>,
     ) where
         T: Clone,
     {
@@ -1015,7 +1155,19 @@ impl<T> Outbox<T> {
                 return;
             }
             let taken = batch.len();
-            let unsent = send(batch);
+            let handed = Handed::default();
+            let unsent = {
+                // Where `send` panics after it handed the batch over, the
+                // batch leaves the line on the way out.
+                let guard = TakenIfHanded {
+                    outbox: self,
+                    taken,
+                    handed: &handed,
+                };
+                let unsent = send(batch, &handed);
+                std::mem::forget(guard);
+                unsent
+            };
             let refused = !unsent.is_empty();
             {
                 let mut queue = self.queue();
@@ -1035,7 +1187,7 @@ impl<T> Outbox<T> {
         &self,
         events: Vec<T>,
         reaches: impl FnMut() -> bool,
-        send: impl FnMut(Vec<T>) -> Vec<T>,
+        send: impl FnMut(Vec<T>, &Handed) -> Vec<T>,
     ) where
         T: Clone,
     {
@@ -1692,7 +1844,7 @@ mod tests {
         outbox.send(
             vec![1, 2],
             || false,
-            |e| {
+            |e, _| {
                 sent.borrow_mut().extend(e);
                 Vec::new()
             },
@@ -1702,7 +1854,7 @@ mod tests {
         outbox.send(
             vec![3],
             || false,
-            |e| {
+            |e, _| {
                 sent.borrow_mut().extend(e);
                 Vec::new()
             },
@@ -1710,7 +1862,7 @@ mod tests {
         outbox.send(
             Vec::new(),
             || true,
-            |e| {
+            |e, _| {
                 sent.borrow_mut().extend(e);
                 Vec::new()
             },
@@ -1720,7 +1872,7 @@ mod tests {
         outbox.send(
             vec![4],
             || true,
-            |e| {
+            |e, _| {
                 sent.borrow_mut().extend(e);
                 Vec::new()
             },
@@ -1733,7 +1885,7 @@ mod tests {
                 asked = true;
                 true
             },
-            |_| panic!("nothing to send"),
+            |_, _| panic!("nothing to send"),
         );
         assert!(!asked, "nothing waiting, nothing asked");
     }
@@ -1750,7 +1902,7 @@ mod tests {
             outbox.send(
                 vec![1],
                 || true,
-                |_| {
+                |_, _| {
                     let (tx, rx) = std::sync::mpsc::channel();
                     let outbox = &outbox;
                     scope.spawn(move || {
@@ -1778,14 +1930,14 @@ mod tests {
         let outbox: std::sync::Arc<Outbox<u32>> = std::sync::Arc::new(Outbox::default());
         let o = std::sync::Arc::clone(&outbox);
         let _ = std::thread::spawn(move || {
-            o.send(vec![1], || true, |_| panic!("send failed"));
+            o.send(vec![1], || true, |_, _| panic!("send failed"));
         })
         .join();
         let mut sent = Vec::new();
         outbox.send(
             vec![2],
             || true,
-            |batch| {
+            |batch, _| {
                 sent.extend(batch);
                 Vec::new()
             },
@@ -1816,7 +1968,7 @@ mod tests {
                 b.wait();
                 o.flush(
                     || true,
-                    |batch| {
+                    |batch, _| {
                         s.fetch_add(batch.len(), Ordering::SeqCst);
                         Vec::new()
                     },
@@ -1827,7 +1979,7 @@ mod tests {
             outbox.send(
                 vec![1],
                 || true,
-                |batch| {
+                |batch, _| {
                     s.fetch_add(batch.len(), Ordering::SeqCst);
                     Vec::new()
                 },
@@ -1835,7 +1987,7 @@ mod tests {
             a.join().unwrap();
             if outbox.waiting() > 0 {
                 left += 1;
-                outbox.flush(|| true, |_| Vec::new());
+                outbox.flush(|| true, |_, _| Vec::new());
             }
         }
         assert_eq!(
@@ -1854,7 +2006,7 @@ mod tests {
         outbox.send(
             vec![1, 2, 3],
             || true,
-            |batch| {
+            |batch, _| {
                 sent.extend(batch.iter().take(1).copied());
                 batch[1..].to_vec()
             },
@@ -1863,7 +2015,7 @@ mod tests {
         outbox.send(
             vec![4],
             || true,
-            |batch| {
+            |batch, _| {
                 sent.extend(batch);
                 Vec::new()
             },
@@ -2001,8 +2153,9 @@ mod tests {
             o.send(
                 vec![1],
                 || true,
-                |batch| {
+                |batch, handed| {
                     s.lock().unwrap().extend(batch);
+                    handed.went_out();
                     panic!("after the send went out");
                 },
             );
@@ -2012,7 +2165,7 @@ mod tests {
         outbox.send(
             vec![2],
             || true,
-            |batch| {
+            |batch, _| {
                 s.lock().unwrap().extend(batch);
                 Vec::new()
             },
@@ -2042,6 +2195,95 @@ mod tests {
             "a key typed in doubt is kept: {:?}, {:?}",
             doubt.verdict,
             s.state()
+        );
+    }
+
+    /// After the focus moved, a fresh press in that window waits for the
+    /// next look: a look that says no password keeps holding, one that
+    /// finds a password field lets it pass, and without an answer it
+    /// passes once [`PENDING_FOR`] is over. A look begun before opens
+    /// nothing.
+    #[test]
+    fn a_focus_moved_holds_until_the_next_look_and_no_longer() {
+        let gate = SluiceGate::default();
+        let now = Instant::now();
+        let ticket = gate.ticket();
+        gate.allow_until(7, now + Duration::from_secs(1));
+        gate.pend(7, now);
+        assert_eq!(gate.verdict(Some(7), now), GateVerdict::Hold);
+        assert!(gate.pending_for(Some(7), now));
+        assert!(!gate.pending_for(Some(8), now), "another window");
+        assert_eq!(gate.verdict(Some(8), now), GateVerdict::Pass);
+        assert!(
+            !gate.allow_since(ticket, 7, now + Duration::from_secs(1)),
+            "a look begun before the focus moved"
+        );
+        let over = now + PENDING_FOR;
+        assert!(!gate.pending_for(Some(7), over));
+        assert_eq!(gate.verdict(Some(7), over), GateVerdict::Pass, "no answer");
+        gate.pend(7, now);
+        assert!(gate.allow_since(gate.ticket(), 7, now + Duration::from_secs(1)));
+        assert!(!gate.pending_for(Some(7), now), "the look answered");
+        assert_eq!(gate.verdict(Some(7), now), GateVerdict::Hold);
+        gate.pend(7, now);
+        gate.shut();
+        assert!(!gate.pending_for(Some(7), now));
+        assert_eq!(gate.verdict(Some(7), now), GateVerdict::Pass, "a password");
+    }
+
+    /// What was typed after the focus moved goes out alone, in order; a
+    /// release or repeat of a press held before it stays with that press,
+    /// and a press of its own counts as gone out.
+    #[test]
+    fn what_was_typed_after_the_focus_moved_goes_out_alone() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "shift", now);
+        key(&mut s, 2, Down, "a", now);
+        s.split_here();
+        key(&mut s, 2, Up, "a^", now);
+        key(&mut s, 3, Down, "e", now);
+        key(&mut s, 1, Up, "shift^", now);
+        s.split_here();
+        assert!(s.has_split());
+        assert_eq!(
+            s.take_after_split(),
+            vec![Replay::Down("e")],
+            "the first split wins, and the releases of earlier presses stay"
+        );
+        assert!(!s.has_split());
+        assert_eq!(
+            s.on_key(3, Up, KeyKind::Plain, now, || "e^").verdict,
+            Verdict::Untouched,
+            "the release of a press gone out passes"
+        );
+        assert_eq!(
+            plain(s.open(Release::Replay, now)),
+            vec![
+                Replay::Down("shift"),
+                Replay::Down("a"),
+                Replay::Up("a^"),
+                Replay::Up("shift^"),
+            ]
+        );
+    }
+
+    /// The look said the field may be held for: everything stays held, in
+    /// the order typed.
+    #[test]
+    fn a_split_kept_holds_everything_in_order() {
+        let mut s = sluice();
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        s.split_here();
+        key(&mut s, 2, Down, "e", now);
+        s.keep_split();
+        assert!(s.take_after_split().is_empty());
+        assert_eq!(
+            plain(s.open(Release::Replay, now)),
+            vec![Replay::Down("a"), Replay::Down("e")]
         );
     }
 }

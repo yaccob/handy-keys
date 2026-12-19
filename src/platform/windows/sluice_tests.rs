@@ -633,6 +633,7 @@ fn review_the_hook_never_waits_for_a_lock_the_sluice_holds_while_it_sends() {
         extended: false,
         is_key_down: true,
         mods: None,
+        window: None,
     };
     {
         let mut s = sluice.lock().unwrap();
@@ -882,6 +883,7 @@ fn review_a_unicode_packet_goes_out_as_its_character() {
         extended: false,
         is_key_down: true,
         mods: None,
+        window: None,
     };
     let inputs = win_sluice::key_inputs(&[(packet, REPLAY_EXTRA_INFO)]);
     // SAFETY: a keyboard input.
@@ -1125,6 +1127,7 @@ fn typed(vk: u16, down: bool, mods: Option<u8>) -> (HeldKey, usize) {
             extended: false,
             is_key_down: down,
             mods,
+            window: None,
         },
         0,
     )
@@ -1200,6 +1203,7 @@ fn altgrs_phantom_ctrl_is_no_modifier_of_its_own() {
         extended: false,
         is_key_down: true,
         mods: None,
+        window: None,
     };
     let batch = vec![
         (phantom, 0),
