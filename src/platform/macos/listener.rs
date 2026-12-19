@@ -4145,6 +4145,218 @@ mod tap_through_tests {
         assert_eq!(person_modifiers(out[0].1), vec![CGEventFlags::MaskCommand]);
     }
 
+    const VK_Z: u16 = 0x06;
+
+    /// Deliver an event the process `pid` posted with `user_data` in its
+    /// `EventSourceUserData`; returns whether the original was stopped.
+    fn send_with_data(
+        rig: &Rig,
+        pid: i64,
+        user_data: i64,
+        event_type: CGEventType,
+        keycode: u16,
+        flags: CGEventFlags,
+    ) -> bool {
+        let event = CGEvent::new_keyboard_event(None, keycode, event_type != CGEventType::KeyUp)
+            .expect("keyboard event");
+        CGEvent::set_type(Some(&event), event_type);
+        CGEvent::set_flags(Some(&event), flags);
+        CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUnixProcessID, pid);
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            CGEventField::EventSourceUserData,
+            user_data,
+        );
+        let returned = unsafe {
+            event_tap_callback(
+                std::ptr::null_mut(),
+                event_type,
+                NonNull::from(&*event),
+                &rig.ctx as *const CallbackCtx as *mut c_void,
+            )
+        };
+        returned.is_null()
+    }
+
+    /// The flags of each `keycode` among `out`.
+    fn flags_of(out: &[(Posted, CGEventFlags)], keycode: u16) -> Vec<Vec<CGEventFlags>> {
+        out.iter()
+            .filter(|(p, _)| p.0 == keycode)
+            .map(|(_, flags)| person_modifiers(*flags))
+            .collect()
+    }
+
+    #[test]
+    fn a_command_the_person_let_go_of_before_the_callers_paste_is_not_theirs() {
+        // ⌘Tab into the window, ⌘ let go of, then the caller pastes and the
+        // person types "a".
+        let (rig, shared) = sluiced_as_a_dictation();
+        let cmd = CGEventFlags::MaskCommand;
+        rig.send(CGEventType::FlagsChanged, VK_COMMAND, false, cmd, 0);
+        rig.send(
+            CGEventType::FlagsChanged,
+            VK_COMMAND,
+            false,
+            CGEventFlags::empty(),
+            5,
+        );
+        own_paste(&rig, CGEventType::FlagsChanged, 10, |at| {
+            assert!(rig.send(CGEventType::KeyDown, VK_A, false, cmd, at), "held");
+        });
+        let out = let_out(&rig, &shared);
+        assert_eq!(flags_of(&out, VK_A), vec![Vec::<CGEventFlags>::new()]);
+    }
+
+    #[test]
+    fn a_shift_the_person_let_go_of_before_the_callers_marked_shift_is_not_theirs() {
+        // The dictation ended with ⇧↩: the person's ⇧ goes up, then the
+        // caller sends its own ⇧↩ after the text, marked.
+        let (rig, shared) = sluiced_as_a_dictation();
+        let shift = CGEventFlags::MaskShift;
+        rig.send(CGEventType::FlagsChanged, VK_LEFT_SHIFT, false, shift, 0);
+        rig.send(
+            CGEventType::FlagsChanged,
+            VK_LEFT_SHIFT,
+            false,
+            CGEventFlags::empty(),
+            5,
+        );
+        send_marked(
+            &rig,
+            this_process(),
+            CGEventType::FlagsChanged,
+            VK_LEFT_SHIFT,
+            shift,
+        );
+        assert!(
+            rig.send(CGEventType::KeyDown, VK_A, false, shift, 10),
+            "held"
+        );
+        send_marked(
+            &rig,
+            this_process(),
+            CGEventType::FlagsChanged,
+            VK_LEFT_SHIFT,
+            CGEventFlags::empty(),
+        );
+        let out = let_out(&rig, &shared);
+        assert_eq!(flags_of(&out, VK_A), vec![Vec::<CGEventFlags>::new()]);
+    }
+
+    #[test]
+    fn a_command_the_person_presses_again_during_the_callers_paste_is_theirs() {
+        // ⌘C, ⌘ let go of, then ⌘ held for ⌘Z while the caller pastes.
+        let (rig, shared) = sluiced_as_a_dictation();
+        let cmd = CGEventFlags::MaskCommand;
+        rig.send(CGEventType::FlagsChanged, VK_COMMAND, false, cmd, 0);
+        rig.send(
+            CGEventType::FlagsChanged,
+            VK_COMMAND,
+            false,
+            CGEventFlags::empty(),
+            5,
+        );
+        own_paste(&rig, CGEventType::FlagsChanged, 10, |at| {
+            rig.send(CGEventType::FlagsChanged, VK_COMMAND, false, cmd, at);
+            assert!(rig.send(CGEventType::KeyDown, VK_Z, false, cmd, at), "held");
+        });
+        rig.send(CGEventType::KeyDown, VK_C, false, cmd, 20);
+        let out = let_out(&rig, &shared);
+        assert_eq!(
+            flags_of(&out, VK_Z),
+            vec![vec![CGEventFlags::MaskCommand]],
+            "the ⌘ of ⌘Z is the person's"
+        );
+        assert_eq!(
+            flags_of(&out, VK_C),
+            vec![vec![CGEventFlags::MaskCommand]],
+            "and stays theirs after the paste"
+        );
+    }
+
+    #[test]
+    fn a_shift_the_person_lets_go_of_during_the_callers_marked_shift_is_not_theirs() {
+        // The person holds ⇧ while the caller's marked ⇧↩ goes down, and
+        // lets go of it before the caller's: the ⇧ left is the caller's.
+        let (rig, shared) = sluiced_as_a_dictation();
+        let shift = CGEventFlags::MaskShift;
+        rig.send(CGEventType::FlagsChanged, VK_LEFT_SHIFT, false, shift, 0);
+        send_marked(
+            &rig,
+            this_process(),
+            CGEventType::FlagsChanged,
+            VK_LEFT_SHIFT,
+            shift,
+        );
+        // The system still has the caller's ⇧ down.
+        rig.send(CGEventType::FlagsChanged, VK_LEFT_SHIFT, false, shift, 5);
+        assert!(
+            rig.send(CGEventType::KeyDown, VK_A, false, shift, 10),
+            "held"
+        );
+        send_marked(
+            &rig,
+            this_process(),
+            CGEventType::FlagsChanged,
+            VK_LEFT_SHIFT,
+            CGEventFlags::empty(),
+        );
+        let out = let_out(&rig, &shared);
+        assert_eq!(flags_of(&out, VK_A), vec![Vec::<CGEventFlags>::new()]);
+    }
+
+    #[test]
+    fn events_the_sluice_or_another_program_sent_never_say_whose_command_is_down() {
+        // During the caller's paste the sluice lets out a key it held (its
+        // flags are those of the moment it was held), and another program
+        // posts a key without ⌘: neither says the caller's ⌘ went up.
+        let (rig, shared) = sluiced_as_a_dictation();
+        let cmd = CGEventFlags::MaskCommand;
+        own_paste(&rig, CGEventType::FlagsChanged, 0, |at| {
+            send_with_data(
+                &rig,
+                0,
+                (SLUICE_TAG << 32) | 7,
+                CGEventType::KeyDown,
+                VK_C,
+                CGEventFlags::empty(),
+            );
+            send_with_data(
+                &rig,
+                4242,
+                0,
+                CGEventType::KeyUp,
+                VK_C,
+                CGEventFlags::empty(),
+            );
+            assert!(rig.send(CGEventType::KeyDown, VK_A, false, cmd, at), "held");
+        });
+        let out = let_out(&rig, &shared);
+        assert_eq!(flags_of(&out, VK_A), vec![Vec::<CGEventFlags>::new()]);
+    }
+
+    #[test]
+    fn escape_during_the_callers_paste_goes_on_without_its_command() {
+        let (rig, shared) = sluiced_as_a_dictation();
+        let cmd = CGEventFlags::MaskCommand;
+        posted();
+        own_paste(&rig, CGEventType::FlagsChanged, 0, |at| {
+            assert!(rig.send(CGEventType::KeyDown, VK_A, false, cmd, at), "held");
+            assert!(
+                rig.send(CGEventType::KeyDown, VK_ESCAPE, false, cmd, at),
+                "escape goes on as a copy behind them"
+            );
+        });
+        let out = posted_with_flags();
+        assert_eq!(flags_of(&out, VK_A), vec![Vec::<CGEventFlags>::new()]);
+        assert_eq!(
+            flags_of(&out, VK_ESCAPE),
+            vec![Vec::<CGEventFlags>::new()],
+            "escape, not ⌘Esc: {out:?}"
+        );
+        drop(shared);
+    }
+
     #[test]
     fn a_mark_key_sets_the_mark_in_the_tap() {
         let (rig, shared) = sluiced(&["F19"], false);

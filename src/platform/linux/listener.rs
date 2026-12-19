@@ -2192,6 +2192,29 @@ mod tests {
     }
 
     #[test]
+    fn the_callers_own_paste_held_by_the_sluice_keeps_its_ctrl() {
+        // A caller that asks the sluice to hold its own keys too: its
+        // Ctrl+V goes out as Ctrl+V, never as "v".
+        let (mut state, sluice, control) = sluiced(&[]);
+        control.set_config(SluiceConfig {
+            commands: crate::sluice::Interrupt::Hold,
+            clicks: crate::sluice::Interrupt::FlushFirst,
+            hold_own_events: true,
+            ..SluiceConfig::default()
+        });
+        let mut out = Vec::new();
+        own_paste(&mut state, &mut out, |_, _| {});
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(
+            down_around(&out, KeyCode::KEY_V),
+            vec![vec![KeyCode::KEY_LEFTCTRL.0]],
+            "{out:?}"
+        );
+        assert_eq!(still_down(&out), vec![], "{out:?}");
+    }
+
+    #[test]
     fn a_key_down_before_closing_keeps_its_key_up_and_repeats() {
         let (mut state, _sluice, control) = sluiced(&[]);
         control.open(Release::Replay);
