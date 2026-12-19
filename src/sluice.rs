@@ -2126,6 +2126,47 @@ mod tests {
     }
 
     #[test]
+    fn a_tapped_press_whose_repeats_go_past_the_limit_opens_the_sluice() {
+        // Two events held and a tapped press with a repeat: four events,
+        // one past the limit of three. The sluice opens as for a fresh
+        // press past it, with what it held first.
+        let mut s = Sluice::new(SluiceConfig {
+            max_events: 3,
+            ..SluiceConfig::default()
+        });
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        key(&mut s, 1, Up, "a^", now);
+        assert_eq!(
+            s.on_tapped(2, KeyKind::Plain, vec!["sp", "sp+"], now),
+            Tapped::Out {
+                release: vec![Replay::Down("a"), Replay::Up("a^")],
+                events: vec!["sp", "sp+"]
+            }
+        );
+        assert_eq!(s.state(), SluiceState::Open);
+        assert_eq!(key(&mut s, 2, Up, "sp^", now).verdict, Verdict::Untouched);
+    }
+
+    #[test]
+    fn a_tapped_press_with_its_repeats_up_to_the_limit_waits() {
+        let mut s = Sluice::new(SluiceConfig {
+            max_events: 4,
+            ..SluiceConfig::default()
+        });
+        let now = t0();
+        s.close(now);
+        key(&mut s, 1, Down, "a", now);
+        key(&mut s, 1, Up, "a^", now);
+        assert_eq!(
+            s.on_tapped(2, KeyKind::Plain, vec!["sp", "sp+"], now),
+            Tapped::Held
+        );
+        assert_eq!(s.state(), SluiceState::Closed { held: 4 });
+    }
+
+    #[test]
     fn an_open_sluice_lets_a_tapped_press_out_at_once() {
         let mut s = sluice();
         let now = t0();

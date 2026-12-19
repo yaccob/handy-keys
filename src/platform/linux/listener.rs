@@ -2954,4 +2954,239 @@ mod tests {
             vec![on(1, KeyCode::KEY_A, 1), on(1, KeyCode::KEY_A, 0)]
         );
     }
+
+    // --- A tapped press waits in the sluice, and the caller's own keys are
+    // neither the person's input nor their modifiers ---
+
+    /// [`sluiced`] with Space as a tap-through hotkey held for 300 ms, and
+    /// the phases it reports.
+    fn sluiced_with_space(
+        hotkeys: &[&str],
+    ) -> (
+        LinuxState,
+        Arc<LinuxSluice>,
+        LinuxSluiceControl,
+        Arc<Mutex<Vec<TapPhase>>>,
+    ) {
+        let (mut state, sluice, control) = sluiced(hotkeys);
+        let tap_hotkeys: TapThroughHotkeys = Arc::new(Mutex::new(Default::default()));
+        tap_hotkeys
+            .lock()
+            .unwrap()
+            .insert("Space".parse().unwrap(), Duration::from_millis(300));
+        let phases = Arc::new(Mutex::new(Vec::new()));
+        let report: TapReporter = {
+            let phases = Arc::clone(&phases);
+            Arc::new(move |e: crate::tap_through::TapEvent| phases.lock().unwrap().push(e.phase))
+        };
+        state.tap = Some(LinuxTap {
+            hotkeys: tap_hotkeys,
+            shared: Arc::new(TapShared::default()),
+            report,
+            repeat: Arc::new(Mutex::new(None)),
+        });
+        (state, sluice, control, phases)
+    }
+
+    /// [`type_key`] at `ms`, with what the listener's thread sends of a
+    /// tapped press too (`KeyVerdict::replay`, which `drain_device` emits
+    /// before anything the sluice lets out).
+    fn type_at(state: &mut LinuxState, out: &mut Out, code: KeyCode, value: i32, ms: u64) {
+        let path = kb(1);
+        let judged = judge(
+            state,
+            Source {
+                path: &path,
+                name: "AT Translated Set 2 keyboard",
+                grabbed: true,
+            },
+            code,
+            value,
+            at(ms),
+            false,
+        );
+        if let Some((to, events)) = judged.verdict.replay {
+            for e in events {
+                out.push((to.clone(), e.code(), e.value()));
+            }
+        }
+        let live = [kb(1), kb(2)];
+        for (p, e) in held_frames(judged.release, &state.forwarded, &live) {
+            out.push((p, e.code(), e.value()));
+        }
+        if judged.passes {
+            note_forwarded(&mut state.forwarded, &path, code, value);
+            out.push((path, code.0, value));
+        }
+    }
+
+    #[test]
+    fn a_space_tapped_while_the_sluice_holds_waits_behind_what_was_typed() {
+        let (mut state, sluice, control, phases) = sluiced_with_space(&[]);
+        let mut out = Vec::new();
+        type_at(&mut state, &mut out, KeyCode::KEY_A, KEY_PRESSED, 0);
+        type_at(&mut state, &mut out, KeyCode::KEY_A, KEY_RELEASED, 10);
+        type_at(&mut state, &mut out, KeyCode::KEY_SPACE, KEY_PRESSED, 100);
+        type_at(&mut state, &mut out, KeyCode::KEY_SPACE, KEY_RELEASED, 150);
+        assert_eq!(
+            *phases.lock().unwrap(),
+            vec![TapPhase::Pressed, TapPhase::Tapped]
+        );
+        assert_eq!(
+            out,
+            vec![],
+            "the tapped Space reached the desktop while the sluice holds the A typed before it"
+        );
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(
+            out,
+            vec![
+                on(1, KeyCode::KEY_A, 1),
+                on(1, KeyCode::KEY_A, 0),
+                on(1, KeyCode::KEY_SPACE, 1),
+                on(1, KeyCode::KEY_SPACE, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_space_cut_short_by_a_letter_while_the_sluice_holds_keeps_its_place() {
+        let (mut state, sluice, control, _phases) = sluiced_with_space(&[]);
+        let mut out = Vec::new();
+        type_at(&mut state, &mut out, KeyCode::KEY_SPACE, KEY_PRESSED, 0);
+        type_at(&mut state, &mut out, KeyCode::KEY_B, KEY_PRESSED, 50);
+        type_at(&mut state, &mut out, KeyCode::KEY_SPACE, KEY_RELEASED, 80);
+        type_at(&mut state, &mut out, KeyCode::KEY_B, KEY_RELEASED, 90);
+        assert_eq!(out, vec![], "Space went out ahead of the dictation's text");
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        assert_eq!(
+            out,
+            vec![
+                on(1, KeyCode::KEY_SPACE, 1),
+                on(1, KeyCode::KEY_B, 1),
+                on(1, KeyCode::KEY_SPACE, 0),
+                on(1, KeyCode::KEY_B, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_persons_hold_key_pressed_during_the_callers_paste_is_its_hotkeys() {
+        // The person presses the hold key (Space) while dotool's Ctrl is
+        // down: their keyboard holds no modifier, so it is the hotkey's
+        // press.
+        let (mut state, _sluice, _control, phases) = sluiced_with_space(&[]);
+        let mut out = Vec::new();
+        own_paste(&mut state, &mut out, |state, out| {
+            type_at(state, out, KeyCode::KEY_SPACE, KEY_PRESSED, 0);
+        });
+        assert_eq!(*phases.lock().unwrap(), vec![TapPhase::Pressed]);
+    }
+
+    #[test]
+    fn the_callers_paste_leaves_the_persons_hold_key_a_hold() {
+        // The person holds Space (the next dictation) and the caller's
+        // paste comes within the hold time: its Ctrl and V are no input of
+        // the person's, so the press is still undecided after them.
+        let (mut state, _sluice, control, phases) = sluiced_with_space(&[]);
+        let mut out = Vec::new();
+        type_at(&mut state, &mut out, KeyCode::KEY_SPACE, KEY_PRESSED, 0);
+        own_paste(&mut state, &mut out, |_, _| {});
+        assert_eq!(
+            *phases.lock().unwrap(),
+            vec![TapPhase::Pressed],
+            "the caller's own paste made the person's hold a tap"
+        );
+        assert_eq!(control.state(), SluiceState::Closed { held: 0 });
+    }
+
+    #[test]
+    fn a_letter_typed_during_the_callers_paste_fires_no_hotkey_on_ctrl() {
+        // A hotkey on Ctrl+A, and the person types "a" while dotool's Ctrl
+        // is down: it is their "a", held like any typed key, not Ctrl+A.
+        let (mut state, _sluice, control) = sluiced(&["Ctrl+A"]);
+        let mut out = Vec::new();
+        own_paste(&mut state, &mut out, |state, out| {
+            type_key(state, out, KeyCode::KEY_A, KEY_PRESSED);
+            type_key(state, out, KeyCode::KEY_A, KEY_RELEASED);
+        });
+        assert_eq!(
+            control.state(),
+            SluiceState::Closed { held: 2 },
+            "the hotkey took the person's plain a"
+        );
+    }
+
+    #[test]
+    fn a_hotkey_the_person_presses_during_the_callers_paste_fires() {
+        // A hotkey on Shift+C, and the person types Shift+C while dotool's
+        // Ctrl is down: their hotkey, not a Ctrl+Shift+C nobody pressed.
+        let (mut state, _sluice, control) = sluiced(&["Shift+C"]);
+        let mut out = Vec::new();
+        own_paste(&mut state, &mut out, |state, out| {
+            type_key(state, out, KeyCode::KEY_LEFTSHIFT, KEY_PRESSED);
+            type_key(state, out, KeyCode::KEY_C, KEY_PRESSED);
+            type_key(state, out, KeyCode::KEY_C, KEY_RELEASED);
+            type_key(state, out, KeyCode::KEY_LEFTSHIFT, KEY_RELEASED);
+        });
+        assert_eq!(
+            control.state(),
+            SluiceState::Closed { held: 0 },
+            "the person's Shift+C was held as a key, not taken by its hotkey"
+        );
+        assert!(
+            !out.iter().any(|(_, c, _)| *c == KeyCode::KEY_C.0),
+            "the hotkey's C reached the desktop: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_space_tapped_while_the_sluice_is_open_goes_on_at_once() {
+        let (mut state, _sluice, control, phases) = sluiced_with_space(&[]);
+        control.open(Release::Replay);
+        let mut out = Vec::new();
+        type_at(&mut state, &mut out, KeyCode::KEY_SPACE, KEY_PRESSED, 0);
+        type_at(&mut state, &mut out, KeyCode::KEY_SPACE, KEY_RELEASED, 50);
+        assert_eq!(
+            *phases.lock().unwrap(),
+            vec![TapPhase::Pressed, TapPhase::Tapped]
+        );
+        assert_eq!(
+            out,
+            vec![on(1, KeyCode::KEY_SPACE, 1), on(1, KeyCode::KEY_SPACE, 0)]
+        );
+    }
+
+    #[test]
+    fn a_longer_tap_waits_in_the_sluice_with_the_presses_it_typed() {
+        // Space held 190 ms where the desktop repeats after 100 ms, every
+        // 50 ms: it typed three spaces, which wait as three presses.
+        let (mut state, sluice, control, _phases) = sluiced_with_space(&[]);
+        *state.tap.as_ref().unwrap().repeat.lock().unwrap() =
+            Some((Duration::from_millis(100), Duration::from_millis(50)));
+        let mut out = Vec::new();
+        type_at(&mut state, &mut out, KeyCode::KEY_A, KEY_PRESSED, 0);
+        type_at(&mut state, &mut out, KeyCode::KEY_A, KEY_RELEASED, 10);
+        type_at(&mut state, &mut out, KeyCode::KEY_SPACE, KEY_PRESSED, 100);
+        type_at(&mut state, &mut out, KeyCode::KEY_SPACE, KEY_RELEASED, 290);
+        assert_eq!(out, vec![], "Space went out ahead of the dictation's text");
+        control.open(Release::Replay);
+        pump(&state, &sluice, &mut out, Instant::now());
+        let space = |value| on(1, KeyCode::KEY_SPACE, value);
+        assert_eq!(
+            out,
+            vec![
+                on(1, KeyCode::KEY_A, 1),
+                on(1, KeyCode::KEY_A, 0),
+                space(1),
+                space(0),
+                space(1),
+                space(0),
+                space(1),
+                space(0),
+            ]
+        );
+    }
 }

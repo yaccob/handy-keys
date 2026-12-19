@@ -757,6 +757,10 @@ impl OwnModifiers {
         }
     }
 
+    /// The tap was off and may have missed modifier events: `hid`, the
+    /// hardware's modifiers now, and `combined`, the system's.
+    fn reconcile(&mut self, _hid: CGEventFlags, _combined: CGEventFlags) {}
+
     /// The groups the caller holds and the person doesn't.
     fn only_ours(&self) -> Vec<(CGEventFlags, u64)> {
         MODIFIER_GROUPS
@@ -4519,29 +4523,37 @@ mod tap_through_tests {
         // During the caller's paste the sluice lets out a key it held (its
         // flags are those of the moment it was held), and another program
         // posts a key without ⌘: neither says the caller's ⌘ went up.
-        let (rig, shared) = sluiced_as_a_dictation();
-        let cmd = CGEventFlags::MaskCommand;
-        own_paste(&rig, CGEventType::FlagsChanged, 0, |at| {
-            send_with_data(
-                &rig,
-                0,
-                (SLUICE_TAG << 32) | 7,
-                CGEventType::KeyDown,
-                VK_C,
-                CGEventFlags::empty(),
+        // A replay posted from this process may carry its process id or
+        // none: both say nothing.
+        for replay_pid in [0, this_process()] {
+            let (rig, shared) = sluiced_as_a_dictation();
+            let cmd = CGEventFlags::MaskCommand;
+            own_paste(&rig, CGEventType::FlagsChanged, 0, |at| {
+                send_with_data(
+                    &rig,
+                    replay_pid,
+                    (SLUICE_TAG << 32) | 7,
+                    CGEventType::KeyDown,
+                    VK_C,
+                    CGEventFlags::empty(),
+                );
+                send_with_data(
+                    &rig,
+                    4242,
+                    0,
+                    CGEventType::KeyUp,
+                    VK_C,
+                    CGEventFlags::empty(),
+                );
+                assert!(rig.send(CGEventType::KeyDown, VK_A, false, cmd, at), "held");
+            });
+            let out = let_out(&rig, &shared);
+            assert_eq!(
+                flags_of(&out, VK_A),
+                vec![Vec::<CGEventFlags>::new()],
+                "replay from {replay_pid}"
             );
-            send_with_data(
-                &rig,
-                4242,
-                0,
-                CGEventType::KeyUp,
-                VK_C,
-                CGEventFlags::empty(),
-            );
-            assert!(rig.send(CGEventType::KeyDown, VK_A, false, cmd, at), "held");
-        });
-        let out = let_out(&rig, &shared);
-        assert_eq!(flags_of(&out, VK_A), vec![Vec::<CGEventFlags>::new()]);
+        }
     }
 
     #[test]
@@ -4638,6 +4650,376 @@ mod tap_through_tests {
         assert_eq!(
             shared.state.lock().unwrap().state(),
             SluiceState::Closed { held: 1 }
+        );
+    }
+
+    // --- The caller's own keys are neither the person's input nor their
+    // modifiers, for the hotkeys, the hold keys and the sluice ---
+
+    /// A closed sluice as DanyWhere sets it, with `tap_through` as the
+    /// hold key and `blocking` as hotkeys.
+    fn held_back_rig(tap_through: &str, blocking: &[&str]) -> (Rig, MacSluice) {
+        let mut rig = Rig::new(tap_through, blocking);
+        let shared: MacSluice = Arc::new(SluiceShared::new());
+        {
+            let mut s = shared.state.lock().unwrap();
+            s.set_config(SluiceConfig {
+                commands: crate::sluice::Interrupt::Hold,
+                clicks: crate::sluice::Interrupt::FlushFirst,
+                ..SluiceConfig::default()
+            });
+            s.close(Instant::now());
+        }
+        rig.ctx.sluice = Some(Arc::clone(&shared));
+        (rig, shared)
+    }
+
+    const BOTH_WAYS: [CGEventType; 2] = [CGEventType::FlagsChanged, CGEventType::KeyDown];
+
+    // The seam, ruled out for a hold key without modifiers: a Space that
+    // goes down while the caller's ⌘ is down matches no hotkey on Space
+    // alone, so it takes the key path, which takes the caller's ⌘ off.
+    #[test]
+    fn a_space_typed_during_the_callers_paste_goes_out_without_its_command() {
+        for modifier_as in BOTH_WAYS {
+            let (rig, shared) = held_back_rig("Space", &[]);
+            let cmd = CGEventFlags::MaskCommand;
+            own_paste(&rig, modifier_as, 0, |at| {
+                assert!(rig.send(CGEventType::KeyDown, VK_SPACE, false, cmd, at));
+                assert!(rig.send(CGEventType::KeyUp, VK_SPACE, false, cmd, at));
+            });
+            assert_eq!(posted(), vec![], "{modifier_as:?}");
+            let out = let_out(&rig, &shared);
+            assert_eq!(
+                flags_of(&out, VK_SPACE),
+                vec![Vec::<CGEventFlags>::new(), Vec::new()],
+                "{modifier_as:?}: {out:?}"
+            );
+        }
+    }
+
+    // The seam, ruled out: a Space that went down before the paste and
+    // goes up while the caller's ⌘ is down.
+    #[test]
+    fn a_space_tapped_across_the_callers_paste_goes_out_without_its_command() {
+        for modifier_as in BOTH_WAYS {
+            let (rig, shared) = held_back_rig("Space", &[]);
+            let cmd = CGEventFlags::MaskCommand;
+            assert!(rig.key(VK_SPACE, Down, 0));
+            own_paste(&rig, modifier_as, 50, |at| {
+                assert!(rig.send(CGEventType::KeyUp, VK_SPACE, false, cmd, at));
+            });
+            assert_eq!(posted(), vec![], "{modifier_as:?}");
+            let out = let_out(&rig, &shared);
+            assert_eq!(
+                flags_of(&out, VK_SPACE),
+                vec![Vec::<CGEventFlags>::new(), Vec::new()],
+                "{modifier_as:?}: {out:?}"
+            );
+        }
+    }
+
+    // The seam, where it leaks: a repeat held back with the press carries
+    // the flags of its own moment, and nothing takes the caller's ⌘ off it
+    // (only where the caller's ⌘ reaches the tap as a key-down, which
+    // sends no held-back press out).
+    #[test]
+    fn a_repeat_held_back_during_the_callers_paste_goes_out_without_its_command() {
+        let (rig, shared) = held_back_rig("Space", &[]);
+        let cmd = CGEventFlags::MaskCommand;
+        let own = this_process();
+        assert!(rig.key(VK_SPACE, Down, 0));
+        rig.send_from(own, CGEventType::KeyDown, VK_COMMAND, false, cmd, 220);
+        assert!(rig.send(CGEventType::KeyDown, VK_SPACE, true, cmd, 225));
+        rig.send_from(own, CGEventType::KeyDown, VK_V, false, cmd, 230);
+        rig.send_from(own, CGEventType::KeyUp, VK_V, false, cmd, 231);
+        rig.send_from(
+            own,
+            CGEventType::KeyUp,
+            VK_COMMAND,
+            false,
+            CGEventFlags::empty(),
+            232,
+        );
+        assert!(rig.key(VK_SPACE, Up, 240));
+        let out = let_out(&rig, &shared);
+        for (p, flags) in &out {
+            assert_eq!(
+                person_modifiers(*flags),
+                vec![],
+                "{p:?} goes out with the caller's ⌘: {out:?}"
+            );
+        }
+    }
+
+    // The caller's paste is no input of the person's: a hold key that went
+    // down just before it is still undecided after it, and a hold once its
+    // time passed.
+    #[test]
+    fn the_callers_paste_leaves_the_persons_hold_key_a_hold() {
+        for modifier_as in BOTH_WAYS {
+            let (rig, shared) = held_back_rig("Space", &[]);
+            assert!(rig.key(VK_SPACE, Down, 0));
+            own_paste(&rig, modifier_as, 50, |_| {});
+            rig.hold_time_passes();
+            assert_eq!(
+                rig.phases(),
+                vec![TapPhase::Pressed, TapPhase::Held],
+                "{modifier_as:?}: the caller's own paste made the person's hold a tap"
+            );
+            assert_eq!(
+                shared.state.lock().unwrap().state(),
+                SluiceState::Closed { held: 0 }
+            );
+        }
+    }
+
+    // The person presses the hold key while the caller's ⌘ is down: their
+    // keyboard holds no modifier, so it is the hotkey's press.
+    #[test]
+    fn the_persons_hold_key_pressed_during_the_callers_paste_is_its_hotkeys() {
+        for modifier_as in BOTH_WAYS {
+            let (rig, _shared) = held_back_rig("Space", &[]);
+            let cmd = CGEventFlags::MaskCommand;
+            own_paste(&rig, modifier_as, 0, |at| {
+                rig.send(CGEventType::KeyDown, VK_SPACE, false, cmd, at);
+            });
+            assert_eq!(rig.phases(), vec![TapPhase::Pressed], "{modifier_as:?}");
+        }
+    }
+
+    // A hotkey on ⌘A, and the person types "a" while the caller's ⌘ is
+    // down: it is their "a", held like any typed key, not the hotkey's.
+    #[test]
+    fn a_letter_typed_during_the_callers_paste_fires_no_hotkey_on_command() {
+        for modifier_as in BOTH_WAYS {
+            let (rig, shared) = held_back_rig("F18", &["Cmd+A"]);
+            let cmd = CGEventFlags::MaskCommand;
+            own_paste(&rig, modifier_as, 0, |at| {
+                rig.send(CGEventType::KeyDown, VK_A, false, cmd, at);
+                rig.send(CGEventType::KeyUp, VK_A, false, cmd, at);
+            });
+            assert_eq!(
+                shared.state.lock().unwrap().state(),
+                SluiceState::Closed { held: 2 },
+                "{modifier_as:?}: the hotkey took the person's plain a"
+            );
+        }
+    }
+
+    // A hold key on ⇧Space, and the person taps a plain Space while the
+    // caller's own marked ⇧ is down (its ⇧↩ after the text): no press of
+    // the hotkey, and no ⇧ on the Space that goes out.
+    #[test]
+    fn a_plain_space_during_the_callers_marked_shift_is_no_shift_space() {
+        let (rig, shared) = held_back_rig("Shift+Space", &[]);
+        let shift = CGEventFlags::MaskShift;
+        send_marked(
+            &rig,
+            this_process(),
+            CGEventType::FlagsChanged,
+            VK_LEFT_SHIFT,
+            shift,
+        );
+        rig.send(CGEventType::KeyDown, VK_SPACE, false, shift, 10);
+        rig.send(CGEventType::KeyUp, VK_SPACE, false, shift, 50);
+        send_marked(
+            &rig,
+            this_process(),
+            CGEventType::FlagsChanged,
+            VK_LEFT_SHIFT,
+            CGEventFlags::empty(),
+        );
+        let phases = rig.phases();
+        let out = let_out(&rig, &shared);
+        assert_eq!(
+            (phases, flags_of(&out, VK_SPACE)),
+            (vec![], vec![Vec::<CGEventFlags>::new(), Vec::new()]),
+            "{out:?}"
+        );
+    }
+
+    // A ⌘ the person pressed while the tap heard nothing (Secure Input, a
+    // disabled tap) and still holds: the hardware's ⌘C before the paste
+    // says it is down, so a key typed during the paste keeps it.
+    #[test]
+    fn a_command_the_person_pressed_unheard_stays_theirs_during_the_paste() {
+        let (rig, shared) = held_back_rig("F18", &[]);
+        let cmd = CGEventFlags::MaskCommand;
+        assert!(rig.send(CGEventType::KeyDown, VK_C, false, cmd, 0));
+        assert!(rig.send(CGEventType::KeyUp, VK_C, false, cmd, 5));
+        own_paste(&rig, CGEventType::FlagsChanged, 10, |at| {
+            assert!(rig.send(CGEventType::KeyDown, VK_Z, false, cmd, at));
+        });
+        let out = let_out(&rig, &shared);
+        assert_eq!(
+            flags_of(&out, VK_Z),
+            vec![vec![CGEventFlags::MaskCommand]],
+            "{out:?}"
+        );
+    }
+
+    // The tap is disabled while the sluice drains: what was typed during
+    // the draining may not be posted through the tap ahead of the replay
+    // still on its way from the HID level.
+    #[test]
+    fn a_tap_disabled_while_the_sluice_drains_keeps_the_typed_order() {
+        let (rig, shared) = held_back_rig("F18", &[]);
+        assert!(rig.key(VK_A, Down, 0));
+        // Opened: "a" is on its way at the HID level (not posted here).
+        let on_its_way = shared
+            .state
+            .lock()
+            .unwrap()
+            .open(Release::Replay, Instant::now());
+        assert_eq!(on_its_way.len(), 1);
+        assert!(rig.key(VK_C, Down, 10), "typed while draining: held");
+        rig.send(
+            CGEventType::TapDisabledByTimeout,
+            0,
+            false,
+            CGEventFlags::empty(),
+            20,
+        );
+        assert_eq!(
+            posted(),
+            vec![],
+            "c went out through the tap while the a before it has not come back"
+        );
+        // The a comes back: the c follows it.
+        assert!(!send_with_data(
+            &rig,
+            0,
+            (SLUICE_TAG << 32) | i64::from(on_its_way[0].seq),
+            CGEventType::KeyDown,
+            VK_A,
+            CGEventFlags::empty(),
+        ));
+        assert_eq!(posted(), vec![(VK_C, true, false, true)]);
+    }
+
+    #[test]
+    fn a_hotkey_the_person_presses_during_the_callers_paste_fires() {
+        // A hotkey on ⌃⇧C, and the person presses it while the caller's ⌘
+        // is down: their hotkey, not a ⌘⌃⇧C nobody pressed.
+        for modifier_as in BOTH_WAYS {
+            let (rig, shared) = held_back_rig("F18", &["Ctrl+Shift+C"]);
+            let ctrl = CGEventFlags::MaskControl;
+            let shift = CGEventFlags::MaskShift;
+            let cmd = CGEventFlags::MaskCommand;
+            rig.send(CGEventType::FlagsChanged, 0x3B, false, ctrl, 0);
+            rig.send(
+                CGEventType::FlagsChanged,
+                VK_LEFT_SHIFT,
+                false,
+                ctrl | shift,
+                1,
+            );
+            own_paste(&rig, modifier_as, 10, |at| {
+                assert!(rig.send(CGEventType::KeyDown, VK_C, false, ctrl | shift | cmd, at));
+                assert!(rig.send(CGEventType::KeyUp, VK_C, false, ctrl | shift | cmd, at));
+            });
+            assert_eq!(
+                shared.state.lock().unwrap().state(),
+                SluiceState::Closed { held: 0 },
+                "{modifier_as:?}: the person's ⌃⇧C was held as a key, not taken by its hotkey"
+            );
+        }
+    }
+
+    #[test]
+    fn a_disabled_tap_reads_again_whose_modifiers_are_down() {
+        let cmd = CGEventFlags::MaskCommand;
+        // The person's ⌘ and the caller's, then the tap was off while the
+        // person let go of theirs: the hardware's state has no ⌘, the
+        // system's has the caller's.
+        let mut own = OwnModifiers::default();
+        own.note(
+            CGEventType::FlagsChanged,
+            VK_COMMAND,
+            cmd,
+            KeySender::Hardware,
+        );
+        own.note(CGEventType::FlagsChanged, VK_COMMAND, cmd, KeySender::Us);
+        own.reconcile(CGEventFlags::empty(), cmd);
+        assert_eq!(own.persons_flags(cmd), CGEventFlags::empty());
+        // A ⌘ the person pressed while the tap was off: the hardware's state
+        // has it, and the caller's ⌘ after it leaves it theirs.
+        let mut own = OwnModifiers::default();
+        own.reconcile(cmd, cmd);
+        own.note(CGEventType::FlagsChanged, VK_COMMAND, cmd, KeySender::Us);
+        assert_eq!(own.persons_flags(cmd), cmd);
+    }
+
+    /// What the sluice holds, let out as its opening lets it out: each
+    /// event numbered at the HID level and back through the tap, with what
+    /// the tap posts behind it; `during` runs while the replay is on its
+    /// way. The keycode of each event the application gets, and whether it
+    /// is a key-down, in order.
+    fn let_out_through_the_hid_level(
+        rig: &Rig,
+        shared: &MacSluice,
+        during: impl FnOnce(),
+    ) -> Vec<(u16, bool)> {
+        posted();
+        let numbered = shared
+            .state
+            .lock()
+            .unwrap()
+            .open(Release::Replay, Instant::now());
+        during();
+        let mut seen: Vec<(u16, bool)> = posted().into_iter().map(|p| (p.0, p.1)).collect();
+        for n in numbered {
+            let (event, ups_first) = match n.replay {
+                Replay::Down(Some(e)) | Replay::Up(Some(e)) => (e, false),
+                Replay::RepeatAsPress(Some(e)) => (e, true),
+                _ => continue,
+            };
+            let keycode =
+                CGEvent::integer_value_field(Some(&event.0), CGEventField::KeyboardEventKeycode)
+                    as u16;
+            let flags = CGEvent::flags(Some(&event.0));
+            let mut back = Vec::new();
+            if ups_first {
+                back.push((CGEventType::KeyUp, 0));
+                back.push((CGEventType::KeyDown, n.seq));
+            } else {
+                back.push((CGEvent::r#type(Some(&event.0)), n.seq));
+            }
+            for (event_type, seq) in back {
+                let data = (SLUICE_TAG << 32) | i64::from(seq);
+                if !send_with_data(rig, 0, data, event_type, keycode, flags) {
+                    seen.push((keycode, event_type != CGEventType::KeyUp));
+                }
+                seen.extend(posted().into_iter().map(|p| (p.0, p.1)));
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn a_press_tapped_while_the_sluice_drains_comes_behind_the_replay() {
+        let (rig, shared) = sluiced_space(false);
+        assert!(rig.key(VK_A, Down, 0));
+        assert!(rig.key(VK_A, Up, 10));
+        let out = let_out_through_the_hid_level(&rig, &shared, || {
+            assert!(rig.key(VK_SPACE, Down, 100), "held back");
+            assert!(
+                rig.key(VK_SPACE, Up, 150),
+                "tapped while draining: it waits"
+            );
+            assert!(rig.key(VK_C, Down, 160), "typed while draining: held");
+        });
+        assert_eq!(rig.phases(), vec![TapPhase::Pressed, TapPhase::Tapped]);
+        assert_eq!(
+            out,
+            vec![
+                (VK_A, true),
+                (VK_A, false),
+                (VK_SPACE, true),
+                (VK_SPACE, false),
+                (VK_C, true),
+            ]
         );
     }
 }
