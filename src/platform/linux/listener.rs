@@ -64,7 +64,7 @@ use evdev::{
 use crate::error::{Error, Result};
 use crate::platform::state::{release_events, reports_click, stale_modifiers, RECONCILABLE};
 use crate::platform::state::{BlockingHotkeys, ListenerState, ReportedDown};
-use crate::sluice::{GateVerdict, KeyKind, Replay, SluiceControl, SluiceState, Verdict};
+use crate::sluice::{GateVerdict, KeyKind, Replay, SluiceControl, SluiceState, Tapped, Verdict};
 use crate::tap_through::{
     self, Current, Flushed, KeyRepeat, PressPart, TapConfig, TapPhase, TapReporter, TapShared,
     TapThroughHotkeys,
@@ -157,8 +157,15 @@ struct LinuxState {
     device_ids: HashMap<PathBuf, u32>,
     /// The keyboards whose keys are the caller's own (its typing tool's,
     /// [`LinuxSluice::is_own_source`]): their modifiers (the Ctrl of its
-    /// paste) are never a held key's.
+    /// paste) are never a held key's, nor the person's for the hotkeys and
+    /// the hold keys, and their keys are no input of the person's.
     own_devices: HashSet<PathBuf>,
+    /// The modifiers each keyboard holds down by its own events, grabbed or
+    /// not: whose a modifier down now is ([`LinuxState::persons_modifiers`]).
+    pressed: HashMap<PathBuf, Modifiers>,
+    /// The keyboards whose events go out through a clone: only their
+    /// tapped presses can wait in the sluice.
+    grabbed: HashSet<PathBuf>,
 }
 
 /// The listener's part of tap-through hotkeys. A held-back event is kept as
@@ -177,7 +184,9 @@ struct KeyVerdict {
     /// Withhold the event from the clone.
     block: bool,
     /// A tapped key to send on first: the device whose clone carries it, and
-    /// its events, each its own frame.
+    /// its events, each its own frame. Where the sluice holds keys, it takes
+    /// the tapped key as one typed now ([`sluice_tapped`]), and none is
+    /// left here.
     replay: Option<(PathBuf, Vec<InputEvent>)>,
 }
 
@@ -324,6 +333,8 @@ pub(crate) fn spawn(
         forwarded: HashMap::new(),
         device_ids: HashMap::new(),
         own_devices: HashSet::new(),
+        pressed: HashMap::new(),
+        grabbed: HashSet::new(),
     };
     // Adopt modifiers physically held right now (e.g. the listener was
     // started from a hotkey press) so they ride along on the next event.
@@ -705,6 +716,9 @@ fn reconcile_tracked_modifiers(state: &mut LinuxState, physical: Modifiers) {
         let _ = state.listener.event_sender.send(event);
     }
     state.listener.current_modifiers |= physical & RECONCILABLE & !state.listener.current_modifiers;
+    for mods in state.pressed.values_mut() {
+        *mods &= physical;
+    }
     // A modifier no longer physically held anywhere can't produce a
     // release event that would need blocking; drop its stale blocked bit
     // (e.g. left by a keyboard unplugged mid-hold) so a later forwarded
@@ -905,6 +919,8 @@ fn flush_held(sluice: &LinuxSluice, now: Instant) -> Vec<Replay<HeldKey>> {
 fn forget_device(state: &mut LinuxState, path: &Path) {
     state.forwarded.remove(path);
     state.own_devices.remove(path);
+    state.pressed.remove(path);
+    state.grabbed.remove(path);
     let (Some(sluice), Some(&id)) = (&state.sluice, state.device_ids.get(path)) else {
         return;
     };
@@ -1098,14 +1114,150 @@ fn judge(
             passes: true,
         };
     }
-    let verdict = process_key_at(state, code, value, ts, source.path);
+    if state
+        .sluice
+        .as_ref()
+        .is_some_and(|sluice| sluice.is_own_source(source.name))
+    {
+        state.own_devices.insert(source.path.to_path_buf());
+    }
+    note_pressed(&mut state.pressed, source.path, code, value);
+    if source.grabbed {
+        state.grabbed.insert(source.path.to_path_buf());
+    } else {
+        state.grabbed.remove(source.path);
+    }
+    let mut verdict = process_key_at(state, code, value, ts, source.path);
+    let mut release = sluice_tapped(state, &mut verdict);
     let step = sluice_step(state, source, code, value, verdict.block);
+    release.extend(step.release);
     let passes = !verdict.block && !step.hold;
     Judged {
         verdict,
-        release: step.release,
+        release,
         passes,
     }
+}
+
+/// A modifier of a keyboard's own events: note it down or up there.
+fn note_pressed(pressed: &mut HashMap<PathBuf, Modifiers>, path: &Path, code: KeyCode, value: i32) {
+    let Some(modifier) = key_code_to_modifier(code) else {
+        return;
+    };
+    let mods = pressed
+        .entry(path.to_path_buf())
+        .or_insert(Modifiers::empty());
+    match value {
+        KEY_PRESSED => *mods |= modifier,
+        KEY_RELEASED => *mods &= !modifier,
+        _ => {}
+    }
+}
+
+/// A tapped tap-through press the hotkeys let go of ([`KeyVerdict::replay`])
+/// is a key the person typed: while the sluice holds keys it waits there in
+/// the order typed, as any key typed now would
+/// ([`crate::sluice::Sluice::on_tapped`]), and its key-up to come waits with
+/// it. Returns what goes out ahead of the event at hand: what the sluice
+/// let out for the press and the press itself, where it goes out now; the
+/// replay is then the sluice's, and none is left in `verdict`.
+fn sluice_tapped(state: &mut LinuxState, verdict: &mut KeyVerdict) -> Vec<Replay<HeldKey>> {
+    let Some(sluice) = state.sluice.clone() else {
+        return Vec::new();
+    };
+    let Some((device, events)) = &verdict.replay else {
+        return Vec::new();
+    };
+    let Some(code) = events.first().map(|e| e.code()) else {
+        return Vec::new();
+    };
+    if !state.grabbed.contains(device) {
+        return Vec::new();
+    }
+    let count = events.iter().filter(|e| e.value() == KEY_PRESSED).count();
+    let device = device.clone();
+    let mut s = lock(&sluice.shared.state);
+    if !s.is_holding() {
+        return Vec::new();
+    }
+    let key_id = (device_id(state, &device) << 16) | u32::from(code);
+    let seen = state
+        .forwarded
+        .iter()
+        .filter(|(path, _)| !state.own_devices.contains(*path))
+        .fold(Modifiers::empty(), |all, (_, m)| all | *m);
+    let kind = kind_of(
+        &sluice,
+        state.persons_modifiers(false),
+        key_code_to_key(KeyCode(code)),
+    );
+    let now = Instant::now();
+    let held = vec![
+        HeldKey {
+            device,
+            code,
+            modifiers: seen,
+        };
+        count.max(1)
+    ];
+    // Each press after the first as a press of its own.
+    let as_presses = |held: Vec<HeldKey>| {
+        let mut held = held.into_iter();
+        held.next()
+            .map(Replay::Down)
+            .into_iter()
+            .chain(held.map(Replay::RepeatAsPress))
+            .collect::<Vec<_>>()
+    };
+    // The caller's gate decides as for a fresh press (see [`sluice_step`]).
+    if matches!(kind, KeyKind::Plain | KeyKind::Command) {
+        match sluice
+            .shared
+            .gate
+            .verdict(Some(crate::sluice::LINUX_WINDOW), now)
+        {
+            GateVerdict::Hold => {}
+            GateVerdict::Pass => {
+                s.let_press_pass(key_id);
+                return Vec::new();
+            }
+            GateVerdict::LetOutFirst if matches!(s.state(), SluiceState::Closed { .. }) => {
+                s.let_press_pass(key_id);
+                let mut out = s.flush();
+                out.extend(as_presses(held));
+                verdict.replay = None;
+                return out;
+            }
+            // While the sluice drains, nothing overtakes its replay.
+            GateVerdict::LetOutFirst => {}
+        }
+    }
+    match s.on_tapped(key_id, kind, held, now) {
+        Tapped::Held => {
+            verdict.replay = None;
+            Vec::new()
+        }
+        // Nothing goes out ahead of it: it goes on as it would without a
+        // sluice.
+        Tapped::Out { release, .. } if release.is_empty() => Vec::new(),
+        Tapped::Out {
+            mut release,
+            events,
+        } => {
+            verdict.replay = None;
+            release.extend(as_presses(events));
+            release
+        }
+    }
+}
+
+/// The sluice's number of a keyboard ([`LinuxState::device_ids`]).
+fn device_id(state: &mut LinuxState, path: &Path) -> u32 {
+    let next_id = state.device_ids.len() as u32 + 1;
+    *state
+        .device_ids
+        .entry(path.to_path_buf())
+        .or_insert(next_id)
 }
 
 /// The keyboard a key event came from, for the sluice.
@@ -1179,12 +1331,7 @@ fn sluice_step(
         KEY_RELEASED => PressPart::Up,
         _ => return step,
     };
-    let next_id = state.device_ids.len() as u32 + 1;
-    let device_id = *state
-        .device_ids
-        .entry(device.path.to_path_buf())
-        .or_insert(next_id);
-    let key_id = (device_id << 16) | u32::from(code.0);
+    let key_id = (device_id(state, device.path) << 16) | u32::from(code.0);
     let mut s = lock(&sluice.shared.state);
     let own_key = sluice.is_own_source(device.name);
     if own_key {
@@ -1296,12 +1443,38 @@ fn process_key(state: &mut LinuxState, code: KeyCode, value: i32) -> bool {
 }
 
 impl LinuxState {
-    /// Judge a key event against the tap-through hotkeys.
+    /// The modifiers down now as an event of the caller's own keyboard
+    /// (`own`) or of the person's sees them: the person's leave out those
+    /// only the caller's own keyboards hold (its paste's Ctrl, which the
+    /// desktop has down too), so a key they type in that moment is theirs
+    /// as typed, for the hotkeys and the hold keys alike.
+    fn persons_modifiers(&self, own: bool) -> Modifiers {
+        let current = self.listener.current_modifiers;
+        if own {
+            return current;
+        }
+        let (only_own, persons) = self.pressed.iter().fold(
+            (Modifiers::empty(), Modifiers::empty()),
+            |(only_own, persons), (path, m)| {
+                if self.own_devices.contains(path) {
+                    (only_own | *m, persons)
+                } else {
+                    (only_own, persons | *m)
+                }
+            },
+        );
+        current - (only_own - persons)
+    }
+
+    /// Judge a key event against the tap-through hotkeys, with the
+    /// modifiers as its keyboard sees them ([`LinuxState::persons_modifiers`]).
+    #[allow(clippy::too_many_arguments)]
     fn tap_key(
         &mut self,
         code: KeyCode,
         value: i32,
         key: Key,
+        modifiers: Modifiers,
         ts: Duration,
         device: &Path,
         verdict: &mut KeyVerdict,
@@ -1315,7 +1488,7 @@ impl LinuxState {
             _ => PressPart::Up,
         };
         let matched = if part == PressPart::Down {
-            tap_through::lookup(&tap.hotkeys, self.listener.current_modifiers, Some(key))
+            tap_through::lookup(&tap.hotkeys, modifiers, Some(key))
         } else {
             None
         };
@@ -1384,6 +1557,9 @@ fn process_key_inner(
         KEY_PRESSED | KEY_AUTOREPEAT => true,
         _ => return false,
     };
+    // The caller's own keyboard's keys are no input of the person's: they
+    // end no held-back press, and they see every modifier down.
+    let own = state.own_devices.contains(device);
 
     if let Some(changed_modifier) = key_code_to_modifier(code) {
         if value == KEY_AUTOREPEAT {
@@ -1401,11 +1577,14 @@ fn process_key_inner(
         // Only emit when the state actually changed (two keyboards holding
         // the same modifier produce duplicate presses).
         let changed = state.listener.current_modifiers != prev_modifiers;
+        let modifiers = state.persons_modifiers(own);
         if changed {
             // A held-back tap-through key goes out ahead of the change.
-            state.tap_other(ts, verdict);
+            if !own {
+                state.tap_other(ts, verdict);
+            }
             let _ = state.listener.event_sender.send(KeyEvent {
-                modifiers: state.listener.current_modifiers,
+                modifiers,
                 key: None,
                 is_key_down,
                 changed_modifier: Some(changed_modifier),
@@ -1413,10 +1592,7 @@ fn process_key_inner(
         }
 
         return if is_key_down {
-            let block = changed
-                && state
-                    .listener
-                    .should_block(state.listener.current_modifiers, None);
+            let block = changed && state.listener.should_block(modifiers, None);
             if block {
                 state.blocked_modifiers |= changed_modifier;
             } else {
@@ -1440,7 +1616,10 @@ fn process_key_inner(
         return false;
     };
 
-    let tap_current = if matches!(
+    let modifiers = state.persons_modifiers(own);
+    let tap_current = if own {
+        Current::Undecided
+    } else if matches!(
         key,
         Key::MouseLeft | Key::MouseRight | Key::MouseMiddle | Key::MouseX1 | Key::MouseX2
     ) {
@@ -1449,7 +1628,7 @@ fn process_key_inner(
         }
         Current::Undecided
     } else {
-        state.tap_key(code, value, key, ts, device, verdict)
+        state.tap_key(code, value, key, modifiers, ts, device, verdict)
     };
 
     // The press decides; repeats and the release follow it, so the
@@ -1465,9 +1644,7 @@ fn process_key_inner(
         }
         Current::Undecided => match value {
             KEY_PRESSED => {
-                let block = state
-                    .listener
-                    .should_block(state.listener.current_modifiers, Some(key));
+                let block = state.listener.should_block(modifiers, Some(key));
                 if block {
                     state.blocked_keys.insert(code);
                 } else {
@@ -1484,19 +1661,14 @@ fn process_key_inner(
     // noise, and the release of every click reported (same rule as the
     // macOS and Windows listeners).
     if matches!(key, Key::MouseLeft | Key::MouseRight)
-        && !reports_click(
-            &state.reported,
-            code.code(),
-            is_key_down,
-            state.listener.current_modifiers,
-        )
+        && !reports_click(&state.reported, code.code(), is_key_down, modifiers)
     {
         return block;
     }
 
     state.reported.note(code.code(), key, is_key_down);
     let _ = state.listener.event_sender.send(KeyEvent {
-        modifiers: state.listener.current_modifiers,
+        modifiers,
         key: Some(key),
         is_key_down,
         changed_modifier: None,
@@ -1635,6 +1807,8 @@ mod tests {
             forwarded: HashMap::new(),
             device_ids: HashMap::new(),
             own_devices: HashSet::new(),
+            pressed: HashMap::new(),
+            grabbed: HashSet::new(),
         };
         (state, rx, blocking)
     }

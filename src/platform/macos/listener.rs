@@ -684,7 +684,8 @@ enum KeySender {
     /// after its text, which carry [`REPLAY_MARKER`] to pass. (What the tap
     /// sends on itself goes behind it and never comes back to it.)
     Us,
-    /// Anything else: another program, or the sluice's own replays, whose
+    /// Anything else: another program, or the sluice's own replays (from
+    /// this process or none, whichever id the system gives them), whose
     /// flags are those of the moment the key was held. They say nothing
     /// about whose modifiers are down now.
     Other,
@@ -692,17 +693,33 @@ enum KeySender {
 
 impl KeySender {
     fn of(event: &CGEvent, user_data: i64) -> Self {
-        if posted_by_this_process(event) {
+        if user_data >> 32 == SLUICE_TAG {
+            KeySender::Other
+        } else if posted_by_this_process(event) {
             KeySender::Us
-        } else if from_hardware(event)
-            && user_data >> 32 != SLUICE_TAG
-            && user_data != REPLAY_MARKER
-        {
+        } else if from_hardware(event) && user_data != REPLAY_MARKER {
             KeySender::Hardware
         } else {
             KeySender::Other
         }
     }
+}
+
+/// The keycodes of a modifier group's sides that `flags` has down, by their
+/// device-dependent bits (left, then right); the left one where the flags
+/// carry the group without them.
+fn sides_down(flags: CGEventFlags, codes: [u16; 2], device: u64) -> Vec<u16> {
+    let left = 1u64 << device.trailing_zeros();
+    let right = device ^ left;
+    let mut down: Vec<u16> = [(left, codes[0]), (right, codes[1])]
+        .into_iter()
+        .filter(|(bit, _)| flags.0 & bit != 0)
+        .map(|(_, code)| code)
+        .collect();
+    if down.is_empty() {
+        down.push(codes[0]);
+    }
+    down
 }
 
 impl OwnModifiers {
@@ -753,13 +770,46 @@ impl OwnModifiers {
                         self.person.retain(|code| !codes.contains(code));
                     }
                 }
+                // A hardware key's flags with a group down that the caller
+                // doesn't hold and nobody was heard pressing (the tap was
+                // off, Secure Input, before the listener started, a
+                // remapper's): the person's.
+                if event_type != CGEventType::FlagsChanged {
+                    self.learn_unheard(flags);
+                }
+            }
+        }
+    }
+
+    /// The groups `flags` has down that the caller doesn't hold and no key
+    /// of the person's was heard for: the person holds them.
+    fn learn_unheard(&mut self, flags: CGEventFlags) {
+        for (group, codes, device) in MODIFIER_GROUPS {
+            if flags.contains(group)
+                && self.own & group.0 == 0
+                && !codes.iter().any(|c| self.person.contains(c))
+            {
+                self.person.extend(sides_down(flags, codes, device));
             }
         }
     }
 
     /// The tap was off and may have missed modifier events: `hid`, the
-    /// hardware's modifiers now, and `combined`, the system's.
-    fn reconcile(&mut self, _hid: CGEventFlags, _combined: CGEventFlags) {}
+    /// hardware's modifiers now, and `combined`, the system's. A group the
+    /// system has up is nobody's, one the hardware has up isn't the
+    /// person's, and one the hardware has down that the caller doesn't
+    /// hold is.
+    fn reconcile(&mut self, hid: CGEventFlags, combined: CGEventFlags) {
+        for (group, codes, _) in MODIFIER_GROUPS {
+            if !combined.contains(group) {
+                self.own &= !group.0;
+            }
+            if !hid.contains(group) {
+                self.person.retain(|code| !codes.contains(code));
+            }
+        }
+        self.learn_unheard(hid);
+    }
 
     /// The groups the caller holds and the person doesn't.
     fn only_ours(&self) -> Vec<(CGEventFlags, u64)> {
@@ -1059,6 +1109,13 @@ impl CallbackCtx {
         } else {
             None
         };
+        // A copy held back carries the person's modifiers, not those of
+        // the caller's that were down in its moment: what goes out of it
+        // later, the press or a repeat, goes out as typed.
+        let flags = self
+            .own_modifiers
+            .borrow()
+            .persons_flags(CGEvent::flags(Some(event)));
         let Ok(mut state) = tt.shared.state.lock() else {
             return (false, Current::Undecided);
         };
@@ -1068,7 +1125,7 @@ impl CallbackCtx {
             matched,
             (self.clock)(event),
             Instant::now(),
-            || HeldEvent::copy(event),
+            || HeldEvent::copy(event).inspect(|held| CGEvent::set_flags(Some(&held.0), flags)),
         );
         // Reported under the lock, so a press's reports keep their order
         // against the deadline watcher's.
@@ -1350,18 +1407,33 @@ unsafe extern "C-unwind" fn event_tap_callback(
                 ctx.deliver_flushed(proxy, flushed);
             }
         }
-        // The sluice lets everything out rather than lose it.
+        // The sluice lets everything out rather than lose it; one that
+        // drains keeps what it holds behind the replay still on its way
+        // from the HID level, which its watcher lets out after it where the
+        // replay was lost.
         if let Some(sl) = &ctx.sluice {
-            let out = sl.state.lock().map(|mut s| s.forget()).unwrap_or_default();
+            let out = sl
+                .state
+                .lock()
+                .map(|mut s| {
+                    if matches!(s.state(), SluiceState::Draining { .. }) {
+                        Vec::new()
+                    } else {
+                        s.forget()
+                    }
+                })
+                .unwrap_or_default();
             ctx.post_replays(proxy, out);
         }
         // Reconcile modifiers: we may have missed events while disabled.
         // (The key-ups of main keys reported down are the timer's.)
+        let combined = CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState);
+        ctx.own_modifiers.borrow_mut().reconcile(
+            CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState),
+            combined,
+        );
         if let Ok(mut state) = ctx.state.lock() {
-            reconcile_modifiers(
-                &mut state.current_modifiers,
-                CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState),
-            );
+            reconcile_modifiers(&mut state.current_modifiers, combined);
         }
         return event.as_ptr();
     }
@@ -1412,7 +1484,8 @@ unsafe extern "C-unwind" fn event_tap_callback(
     if matches!(
         event_type,
         CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown
-    ) {
+    ) && !posted_by_this_process(cg_event)
+    {
         ctx.tap_other(proxy, cg_event);
     }
     // ... and, by its policy, what the sluice holds.
@@ -1460,6 +1533,17 @@ unsafe extern "C-unwind" fn event_tap_callback(
         } else {
             event_modifiers & !Modifiers::FN
         };
+        // The caller's own keys (its paste) are no input of the person's:
+        // they end no held-back press and see every modifier down. The
+        // person's are judged, by the hotkeys and the hold keys alike, with
+        // the person's modifiers, without those only the caller holds (the
+        // ⌘ of its ⌘V), as they typed them.
+        let by_us = posted_by_this_process(cg_event);
+        let modifiers = if by_us {
+            modifiers
+        } else {
+            ctx.own_modifiers.borrow().persons_modifiers(modifiers)
+        };
 
         match event_type {
             CGEventType::KeyDown => {
@@ -1501,8 +1585,11 @@ unsafe extern "C-unwind" fn event_tap_callback(
                 } else {
                     PressPart::Down
                 };
-                let (flushed, current) =
-                    ctx.tap_key(proxy, cg_event, keycode, part, modifiers, key);
+                let (flushed, current) = if by_us {
+                    (false, Current::Undecided)
+                } else {
+                    ctx.tap_key(proxy, cg_event, keycode, part, modifiers, key)
+                };
                 follows_flush = flushed;
                 should_block = match current {
                     Current::Block => true,
@@ -1577,8 +1664,11 @@ unsafe extern "C-unwind" fn event_tap_callback(
                     return event.as_ptr();
                 }
 
-                let (flushed, current) =
-                    ctx.tap_key(proxy, cg_event, keycode, PressPart::Up, modifiers, key);
+                let (flushed, current) = if by_us {
+                    (false, Current::Undecided)
+                } else {
+                    ctx.tap_key(proxy, cg_event, keycode, PressPart::Up, modifiers, key)
+                };
                 follows_flush = flushed;
                 should_block = match current {
                     Current::Block => true,
@@ -1633,6 +1723,7 @@ unsafe extern "C-unwind" fn event_tap_callback(
                 // end its combination (a modifier lifted, or one of its own
                 // pressed again: it ends when its main key goes up).
                 follows_flush = match changed_modifier {
+                    _ if by_us => false,
                     Some(bit) if keycode_to_key(keycode).is_none() => ctx.tap_modifier(
                         proxy,
                         cg_event,
@@ -1677,6 +1768,11 @@ unsafe extern "C-unwind" fn event_tap_callback(
                         state.current_modifiers | Modifiers::FN
                     } else {
                         state.current_modifiers & !Modifiers::FN
+                    };
+                    let new_modifiers = if by_us {
+                        new_modifiers
+                    } else {
+                        ctx.own_modifiers.borrow().persons_modifiers(new_modifiers)
                     };
 
                     // Check if this modifier-only combo should be blocked

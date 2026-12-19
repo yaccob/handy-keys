@@ -419,8 +419,8 @@ impl<E> SluiceOutcome<E> {
 
 /// What becomes of a tapped tap-through press ([`Sluice::on_tapped`]).
 #[derive(Debug, PartialEq, Eq)]
-// Windows holds a tapped press its own way (`sluice_tap`); Linux not yet.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+// Windows holds a tapped press its own way (`sluice_tap`).
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) enum Tapped<E> {
     /// Held like a key typed now; its repeats and key-up to come are held
     /// with it.
@@ -890,7 +890,7 @@ impl<E> Sluice<E> {
     /// Not held (the sluice open, a command passing alongside, the release
     /// key, a switch), it goes out at once, behind what the sluice let out
     /// for it.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub(crate) fn on_tapped(
         &mut self,
         key_id: u32,
@@ -905,6 +905,17 @@ impl<E> Sluice<E> {
                 events: Vec::new(),
             };
         };
+        // Its repeats count against the limit as its key-down does: past
+        // it, the sluice opens as for a fresh press past it.
+        if matches!(self.gate, Gate::Closed { .. })
+            && self.queue.len() + 1 + events.len() > self.config.max_events
+        {
+            self.gate = Gate::Open;
+            return Tapped::Out {
+                release: self.take_all(),
+                events: std::iter::once(down).chain(events).collect(),
+            };
+        }
         let mut down = Some(down);
         let outcome = self.on_key(key_id, PressPart::Down, kind, now, || {
             // Called once, only when the press is held.
