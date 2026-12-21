@@ -30,7 +30,7 @@ use crate::sluice::{
     Tapped, Verdict,
 };
 use crate::tap_through::{
-    self, Current, Flushed, PressPart, TapConfig, TapPhase, TapReporter, TapShared,
+    self, Current, Flushed, PressPart, TapConfig, TapEvent, TapPhase, TapReporter, TapShared,
     TapThroughHotkeys,
 };
 use crate::types::{Hotkey, Key, KeyEvent, Modifiers};
@@ -105,29 +105,33 @@ pub(crate) fn spawn(
     let thread_state = Arc::clone(&state);
     let thread_running = Arc::clone(&running);
 
-    // Tap-through hotkeys: the state the tap callback and the deadline
-    // watcher share.
-    let tap_through = tap.map(|config| {
-        let shared = Arc::new(TapShared::with_pause(Arc::clone(&config.paused)));
-        tap_through::spawn_deadline_watcher(
-            Arc::clone(&shared),
-            Arc::clone(&running),
-            Arc::clone(&config.report),
-        );
-        MacTap {
-            hotkeys: config.hotkeys,
-            shared,
-            report: config.report,
-        }
-    });
-
     // The sluice comes with the tap-through state: both need a blocking tap.
-    let sluice: Option<MacSluice> = tap_through.as_ref().map(|_| {
+    let sluice: Option<MacSluice> = tap.as_ref().map(|_| {
         let shared: MacSluice = Arc::new(SluiceShared::new());
         let watched = Arc::clone(&shared);
         let watching = Arc::clone(&running);
         thread::spawn(move || run_sluice_watcher(watched, watching));
         shared
+    });
+
+    // Tap-through hotkeys: the state the tap callback and the deadline
+    // watcher share. A trigger's hold closes the sluice as it is reported.
+    let tap_through = tap.map(|config| {
+        let report = match &sluice {
+            Some(sluice) => close_on_held(config.report, Arc::clone(sluice)),
+            None => config.report,
+        };
+        let shared = Arc::new(TapShared::with_pause(Arc::clone(&config.paused)));
+        tap_through::spawn_deadline_watcher(
+            Arc::clone(&shared),
+            Arc::clone(&running),
+            Arc::clone(&report),
+        );
+        MacTap {
+            hotkeys: config.hotkeys,
+            shared,
+            report,
+        }
     });
     let control: Option<Arc<dyn SluiceControl>> = sluice
         .as_ref()
@@ -630,6 +634,27 @@ fn key_up_of(down: &CGEvent) -> Option<CFRetained<CGEvent>> {
     CGEvent::set_type(Some(&up), CGEventType::KeyUp);
     CGEvent::set_integer_value_field(Some(&up), CGEventField::KeyboardEventAutorepeat, 0);
     Some(up)
+}
+
+/// `report`, closing `sluice` first where a tap-through hotkey that is a
+/// trigger turns out a hold ([`TapPhase::Held`]): from then on the press is
+/// the hotkey's, and no key after it may overtake what the caller is about
+/// to do. Its key-down closes nothing, since most such presses are typed
+/// keys (a Space), which a closed sluice would hold back behind them.
+///
+/// Called, as every report, with the tap-through state locked, by the tap
+/// callback or the deadline watcher: before any key after the hold is
+/// judged. Nothing takes the tap-through lock while it holds the sluice's.
+fn close_on_held(report: TapReporter, sluice: MacSluice) -> TapReporter {
+    Arc::new(move |event: TapEvent| {
+        if event.phase == TapPhase::Held && sluice.is_trigger_hotkey(event.hotkey) {
+            if let Ok(mut s) = sluice.state.lock() {
+                s.close(Instant::now());
+            }
+            sluice.wake.notify_all();
+        }
+        report(event);
+    })
 }
 
 /// The sluice's watcher: opens it after its hold time and stops waiting
@@ -4197,6 +4222,58 @@ mod tap_through_tests {
             shared.state.lock().unwrap().state(),
             SluiceState::Closed { held: 1 }
         );
+    }
+
+    #[test]
+    fn a_tap_through_trigger_s_hold_closes_the_sluice_as_it_is_reported() {
+        let shared: MacSluice = Arc::new(SluiceShared::new());
+        let space: Hotkey = "Space".parse().unwrap();
+        shared.triggers.lock().unwrap().insert(space);
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let report: TapReporter = {
+            let heard = Arc::clone(&heard);
+            let shared = Arc::clone(&shared);
+            // What the manager hears comes after the close.
+            Arc::new(move |e: TapEvent| {
+                heard
+                    .lock()
+                    .unwrap()
+                    .push((e.phase, shared.state.lock().unwrap().state()));
+            })
+        };
+        let report = close_on_held(report, Arc::clone(&shared));
+        report(TapEvent {
+            hotkey: space,
+            phase: TapPhase::Pressed,
+        });
+        report(TapEvent {
+            hotkey: space,
+            phase: TapPhase::Held,
+        });
+        assert_eq!(
+            *heard.lock().unwrap(),
+            vec![
+                (TapPhase::Pressed, SluiceState::Open),
+                (TapPhase::Held, SluiceState::Closed { held: 0 }),
+            ],
+            "a typed space closes nothing; the hold closes before it is told"
+        );
+    }
+
+    #[test]
+    fn a_tap_through_hotkey_that_is_no_trigger_closes_nothing_at_its_hold() {
+        let shared: MacSluice = Arc::new(SluiceShared::new());
+        shared
+            .triggers
+            .lock()
+            .unwrap()
+            .insert("F19".parse().unwrap());
+        let report = close_on_held(Arc::new(|_| {}), Arc::clone(&shared));
+        report(TapEvent {
+            hotkey: "Space".parse().unwrap(),
+            phase: TapPhase::Held,
+        });
+        assert_eq!(shared.state.lock().unwrap().state(), SluiceState::Open);
     }
 
     #[test]

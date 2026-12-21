@@ -463,8 +463,6 @@ impl HotkeyManager {
         Ok(())
     }
 
-    /// Make a registered hotkey's key-down close the sluice right in the tap,
-    /// before any key after it is judged.
     /// Mark the sluice's queue now: what it holds so far goes out with
     /// [`HotkeyManager::open_sluice_to_mark`], what is typed from now on
     /// stays. The first mark of a closing wins.
@@ -544,6 +542,11 @@ impl HotkeyManager {
         Ok(())
     }
 
+    /// Make a registered hotkey close the sluice right in the tap, before
+    /// any key after it is judged: a blocking hotkey at its key-down, a
+    /// tap-through hotkey once its press turns out a hold (macOS; its
+    /// key-down, most often a typed key, closes nothing). A hotkey of
+    /// modifiers alone can't be one.
     pub fn set_sluice_trigger(&self, id: HotkeyId, on: bool) -> Result<()> {
         let hotkey = self.get_hotkey(id).ok_or(Error::HotkeyNotFound(id))?;
         self.sluice()?.set_trigger(hotkey, on);

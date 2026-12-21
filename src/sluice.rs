@@ -58,7 +58,8 @@ pub(crate) struct SluiceShared<E> {
     /// (macOS; Linux's listener looks at them at each wakeup).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub wake: Condvar,
-    /// Blocking hotkeys whose key-down closes the sluice in the tap callback.
+    /// Hotkeys that close the sluice: a blocking one's key-down in the tap
+    /// callback, a tap-through one's hold as it is reported (macOS).
     pub triggers: Mutex<HashSet<Hotkey>>,
     /// Blocking hotkeys whose key-down sets the mark in the tap callback.
     pub marks: Mutex<HashSet<Hotkey>>,
@@ -99,6 +100,12 @@ impl<E> SluiceShared<E> {
                 t.iter()
                     .any(|h| h.key == key && h.modifiers.matches(modifiers))
             })
+    }
+
+    /// Whether `hotkey` is a trigger, as registered.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn is_trigger_hotkey(&self, hotkey: Hotkey) -> bool {
+        self.triggers.lock().is_ok_and(|t| t.contains(&hotkey))
     }
 
     /// Whether a key-down with these modifiers and this key is a trigger's.
